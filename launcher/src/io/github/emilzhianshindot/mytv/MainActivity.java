@@ -1,4 +1,4 @@
-package com.mihir.tvhome;
+package io.github.emilzhianshindot.mytv;
 
 import android.app.Activity;
 import android.content.BroadcastReceiver;

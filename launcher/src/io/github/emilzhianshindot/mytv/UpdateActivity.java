@@ -1,4 +1,4 @@
-package com.mihir.tvhome;
+package io.github.emilzhianshindot.mytv;
 
 import android.app.Activity;
 import android.content.ClipData;
@@ -127,7 +127,7 @@ public final class UpdateActivity extends Activity {
             if (Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
                 startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                         Uri.parse("package:" + getPackageName())));
-                changes.setText("Разрешите установку из «ТВ Главная», затем вернитесь и снова нажмите «Установить обновление».");
+                changes.setText("Разрешите установку из «Мой ТВ», затем вернитесь и снова нажмите «Установить обновление».");
                 return;
             }
             Uri apk = UpdateApkProvider.URI;
@@ -156,7 +156,7 @@ public final class UpdateActivity extends Activity {
                 if (update.code > ReleaseUpdate.current(context).versionCode) {
                     activity.runOnUiThread(() -> {
                         if (!activity.isFinishing() && !activity.isDestroyed()) {
-                            Toast.makeText(context, "Доступно обновление ТВ Главная: " + update.tag, Toast.LENGTH_LONG).show();
+                            Toast.makeText(context, "Доступно обновление «Мой ТВ»: " + update.tag, Toast.LENGTH_LONG).show();
                         }
                     });
                 }

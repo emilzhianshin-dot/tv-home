@@ -1,4 +1,4 @@
-package com.mihir.tvhome;
+package io.github.emilzhianshindot.mytv;
 
 import android.content.ContentProvider;
 import android.content.ContentValues;
@@ -11,7 +11,7 @@ import android.provider.OpenableColumns;
 import java.io.FileNotFoundException;
 
 public final class UpdateApkProvider extends ContentProvider {
-    static final Uri URI = Uri.parse("content://com.mihir.tvhome.updates/" + ReleaseUpdate.FILE);
+    static final Uri URI = Uri.parse("content://io.github.emilzhianshindot.mytv.updates/" + ReleaseUpdate.FILE);
 
     @Override public boolean onCreate() { return true; }
 

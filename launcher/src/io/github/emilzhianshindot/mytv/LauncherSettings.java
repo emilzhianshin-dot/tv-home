@@ -1,4 +1,4 @@
-package com.mihir.tvhome;
+package io.github.emilzhianshindot.mytv;
 
 import android.app.Activity;
 import android.app.ActivityManager;
@@ -51,7 +51,7 @@ public final class LauncherSettings extends Activity {
         options = new String[]{"Сделать лаунчером по умолчанию", "Вернуть стандартный лаунчер",
                 "Автозапуск при включении телевизора", "Проверить статус основного лаунчера",
                 "Режим производительности", "Обновление приложения", "Настройки телевизора", "ADB и оптимизация системы", "Первоначальная настройка"};
-        new AlertDialog.Builder(this).setTitle("Настройки ТВ Главная").setItems(options, (d, which) -> {
+        new AlertDialog.Builder(this).setTitle("Настройки «Мой ТВ»").setItems(options, (d, which) -> {
             switch (which) {
                 case 0: chooseHome(false); break;
                 case 1: chooseHome(true); break;
@@ -66,7 +66,7 @@ public final class LauncherSettings extends Activity {
                     break;
                 case 7: startActivity(new Intent(this, SystemOptimizationActivity.class)); finish(); break;
                 default: message("Первоначальная настройка",
-                        "Скопируйте APK на флешку и откройте его в файловом менеджере телевизора. Разрешите установку из этого источника, если Android попросит. Откройте «ТВ Главная» из списка приложений. Кнопка с четырьмя квадратами открывает каталог. Удерживайте OK на приложении, чтобы добавить его в избранное.");
+                        "Скопируйте APK на флешку и откройте его в файловом менеджере телевизора. Разрешите установку из этого источника, если Android попросит. Откройте «Мой ТВ» из списка приложений. Кнопка с четырьмя квадратами открывает каталог. Удерживайте OK на приложении, чтобы добавить его в избранное.");
             }
         }).setNegativeButton("Назад", (d, w) -> finish()).setOnCancelListener(d -> finish()).show();
     }
@@ -80,9 +80,9 @@ public final class LauncherSettings extends Activity {
         }
         String hint = restore
                 ? "В системном списке главных экранов выберите лаунчер производителя."
-                : "В системном списке главных экранов выберите «ТВ Главная».";
+                : "В системном списке главных экранов выберите «Мой ТВ».";
         new AlertDialog.Builder(this).setTitle(restore ? options[1] : options[0])
-                .setMessage(hint + "\n\nЕсли такого меню нет, прошивка может ограничивать смену главного экрана. «ТВ Главная» доступна в списке приложений.")
+                .setMessage(hint + "\n\nЕсли такого меню нет, прошивка может ограничивать смену главного экрана. «Мой ТВ» доступна в списке приложений.")
                 .setPositiveButton("Открыть настройки Android", (d, w) -> {
                     if (!open(new Intent(Settings.ACTION_HOME_SETTINGS), true)
                             && !open(new Intent(Settings.ACTION_SETTINGS), true)) {
@@ -108,7 +108,7 @@ public final class LauncherSettings extends Activity {
 
     private void boot() {
         if (Build.VERSION.SDK_INT >= 29) {
-            message(options[2], "При включении Android открывает выбранный главный экран. Современные версии Android ограничивают самостоятельное открытие приложений из фона. Выберите «ТВ Главная» главным экраном, если телевизор поддерживает эту настройку.");
+            message(options[2], "При включении Android открывает выбранный главный экран. Современные версии Android ограничивают самостоятельное открытие приложений из фона. Выберите «Мой ТВ» главным экраном, если телевизор поддерживает эту настройку.");
             return;
         }
         boolean enabled = preferences(this).getBoolean("boot", false);
@@ -128,8 +128,8 @@ public final class LauncherSettings extends Activity {
     private void status() {
         DisplayMetrics display = new DisplayMetrics();
         getWindowManager().getDefaultDisplay().getRealMetrics(display);
-        message(options[3], (isHome(this) ? "ТВ Главная выбрана основным лаунчером."
-                : "ТВ Главная сейчас не выбрана основным лаунчером.")
+        message(options[3], (isHome(this) ? "«Мой ТВ» выбран основным лаунчером."
+                : "«Мой ТВ» сейчас не выбран основным лаунчером.")
                 + "\nAndroid " + Build.VERSION.RELEASE + " (API " + Build.VERSION.SDK_INT + ")"
                 + "\nТекущий режим экрана: " + display.widthPixels + " × " + display.heightPixels
                 + "\nДоступная системе ОЗУ: " + memory(this).totalMem / (1024 * 1024) + " МБ"

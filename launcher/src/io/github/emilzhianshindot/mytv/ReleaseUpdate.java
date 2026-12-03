@@ -1,4 +1,4 @@
-package com.mihir.tvhome;
+package io.github.emilzhianshindot.mytv;
 
 import android.content.Context;
 import android.content.pm.PackageInfo;
@@ -22,7 +22,7 @@ import java.util.HashSet;
 
 final class ReleaseUpdate {
     private static final String REPO = "emilzhianshin-dot/tv-home";
-    static final String FILE = "tvhome-universal.apk";
+    static final String FILE = "my-tv.apk";
     private static final long APK_LIMIT = 25L * 1024 * 1024;
     private static final String HASH = "downloaded_apk_sha256";
     final String tag, notes;
@@ -46,11 +46,11 @@ final class ReleaseUpdate {
     static File apk(Context context) { return new File(context.getFilesDir(), FILE); }
 
     static ReleaseUpdate latest(Context context) throws Exception {
-        HttpURLConnection connection = connect(new URL("https://api.github.com/repos/" + REPO + "/releases/latest"));
+        HttpURLConnection connection = connect(new URL("https://api.github.com/repos/" + REPO + "/releases?per_page=30"));
         try {
             if (connection.getResponseCode() == 404) throw new InvalidUpdate("В GitHub Releases пока нет опубликованного выпуска.");
             if (connection.getResponseCode() != 200) throw new IOException("GitHub HTTP " + connection.getResponseCode());
-            JSONObject release;
+            JSONArray releases;
             try (InputStream input = connection.getInputStream()) {
                 ByteArrayOutputStream bytes = new ByteArrayOutputStream();
                 byte[] buffer = new byte[8192];
@@ -59,13 +59,23 @@ final class ReleaseUpdate {
                     if (bytes.size() + n > 1024 * 1024) throw new IOException("Release metadata too large");
                     bytes.write(buffer, 0, n);
                 }
-                release = new JSONObject(bytes.toString("UTF-8"));
+                releases = new JSONArray(bytes.toString("UTF-8"));
             }
+            JSONObject release = null;
+            int code = 0;
+            for (int i = 0; i < releases.length(); i++) {
+                JSONObject candidate = releases.getJSONObject(i);
+                String tag = candidate.optString("tag_name");
+                if (candidate.optBoolean("draft") || candidate.optBoolean("prerelease")
+                        || !tag.matches("mytv-[1-9][0-9]{0,8}")) continue;
+                int version = Integer.parseInt(tag.substring("mytv-".length()));
+                if (version > code) {
+                    release = candidate;
+                    code = version;
+                }
+            }
+            if (release == null) throw new InvalidUpdate("В GitHub Releases пока нет выпуска «Мой ТВ».");
             String tag = release.getString("tag_name");
-            if (!tag.matches("tvhome-[1-9][0-9]{0,8}")) {
-                throw new InvalidUpdate("Последний выпуск не соответствует формату обновлений ТВ Главная.");
-            }
-            int code = Integer.parseInt(tag.substring("tvhome-".length()));
             JSONArray assets = release.getJSONArray("assets");
             for (int i = 0; i < assets.length(); i++) {
                 JSONObject asset = assets.getJSONObject(i);

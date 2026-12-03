@@ -1,4 +1,4 @@
-name: Build TV Home APK
+name: Build My TV APK
 
 on:
   workflow_dispatch:
@@ -30,10 +30,10 @@ jobs:
 
       - name: Build and verify APK
         env:
-          TVHOME_KEYSTORE_B64: ${{ secrets.TVHOME_KEYSTORE_B64 }}
-          TVHOME_STORE_PASSWORD: ${{ secrets.TVHOME_STORE_PASSWORD }}
-          TVHOME_KEY_PASSWORD: ${{ secrets.TVHOME_KEY_PASSWORD }}
-          TVHOME_KEY_ALIAS: ${{ secrets.TVHOME_KEY_ALIAS }}
+          TVHOME_KEYSTORE_B64: ${{ secrets.MYTV_KEYSTORE_B64 }}
+          TVHOME_STORE_PASSWORD: ${{ secrets.MYTV_STORE_PASSWORD }}
+          TVHOME_KEY_PASSWORD: ${{ secrets.MYTV_KEY_PASSWORD }}
+          TVHOME_KEY_ALIAS: ${{ secrets.MYTV_KEY_ALIAS }}
         run: |
           mkdir -p dist
           if [[ -n "$TVHOME_KEYSTORE_B64" ]]; then
@@ -42,7 +42,7 @@ jobs:
             printf '%s' "$TVHOME_KEYSTORE_B64" | base64 --decode > launcher/debug.keystore
             bash launcher/build-and-install.sh --build
             "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --min-sdk-version 21 --verbose launcher/build/tvhome.apk
-            cp launcher/build/tvhome.apk dist/tvhome-universal.apk
+            cp launcher/build/tvhome.apk dist/my-tv.apk
           else
             bash launcher/build-and-install.sh --build-unsigned
             cp launcher/build/tvhome-unsigned.apk dist/
@@ -50,7 +50,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: tvhome-universal
+          name: my-tv
           path: dist/*.apk
           if-no-files-found: error
 
@@ -66,12 +66,12 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          name: tvhome-universal
+          name: my-tv
           path: dist
       - name: Publish signed update
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          test -f dist/tvhome-universal.apk || { echo "Existing signing key required"; exit 1; }
+          test -f dist/my-tv.apk || { echo "Existing signing key required"; exit 1; }
           version=$(python3 -c 'from xml.etree import ElementTree as ET; print(ET.parse("launcher/AndroidManifest.xml").getroot().attrib["{http://schemas.android.com/apk/res/android}versionCode"])')
-          gh release create "tvhome-$version" dist/tvhome-universal.apk --target "$GITHUB_SHA" --title "ТВ Главная — сборка $version" --generate-notes
+          gh release create "mytv-$version" dist/my-tv.apk --target "$GITHUB_SHA" --title "Мой ТВ — сборка $version" --generate-notes
