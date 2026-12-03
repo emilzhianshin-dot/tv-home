@@ -2,97 +2,76 @@ name: Build TV Home APK
 
 on:
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish a signed APK to GitHub Releases
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
 
 jobs:
   build:
-    runs-on: windows-latest
+    runs-on: ubuntu-latest
     steps:
-      - name: Get Android 7 sources
-        shell: bash
-        run: |
-          git init
-          git fetch https://github.com/mihirgupta0900/tv-home.git refs/pull/30/head
-          git checkout --detach 64723904eeecbdcc4764bc08aa56aab3107c3358
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
       - name: Install Android SDK packages
-        shell: pwsh
         run: |
-          $sdk = $env:ANDROID_HOME
-          $manager = Get-ChildItem "$sdk\cmdline-tools" -Filter sdkmanager.bat -Recurse | Select-Object -First 1
-          if (-not $manager) { throw "sdkmanager.bat not found in $sdk" }
-          & $manager.FullName "--sdk_root=$sdk" "platforms;android-36" "build-tools;36.0.0"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0"
 
-      - name: Apply KIVI launcher fixes
-        shell: bash
+      - name: Build and verify APK
+        env:
+          TVHOME_KEYSTORE_B64: ${{ secrets.TVHOME_KEYSTORE_B64 }}
+          TVHOME_STORE_PASSWORD: ${{ secrets.TVHOME_STORE_PASSWORD }}
+          TVHOME_KEY_PASSWORD: ${{ secrets.TVHOME_KEY_PASSWORD }}
+          TVHOME_KEY_ALIAS: ${{ secrets.TVHOME_KEY_ALIAS }}
         run: |
-          python - <<'PY'
-          from pathlib import Path
-
-          activity = Path("launcher/src/com/mihir/tvhome/MainActivity.java")
-          source = activity.read_text(encoding="utf-8")
-          translations = {
-              '"ALL APPS"': '"ВСЕ ПРИЛОЖЕНИЯ"',
-              '"Inputs"': '"Входы"',
-              '"Settings"': '"Настройки"',
-              '"Live TV"': '"Эфирное ТВ"',
-              '"All sources…"': '"Все источники…"',
-              "Asosiy qatorga qo'shish": "Добавить в избранное",
-              "Chapga surish": "Сдвинуть влево",
-              "O'ngga surish": "Сдвинуть вправо",
-              "Asosiy qatordan olish": "Убрать из избранного",
-              "Ilovani o'chirish": "Удалить приложение",
-              "GOOD NIGHT": "ДОБРОЙ НОЧИ",
-              "GOOD MORNING": "ДОБРОЕ УТРО",
-              "GOOD AFTERNOON": "ДОБРЫЙ ДЕНЬ",
-              "GOOD EVENING": "ДОБРЫЙ ВЕЧЕР",
-              '"Offline"': '"Нет сети"',
-          }
-          for original, translated in translations.items():
-              if original not in source:
-                  raise SystemExit(f"Missing text: {original}")
-              source = source.replace(original, translated)
-
-          source = source.replace(
-              'date.setText(new SimpleDateFormat("EEEE  d MMMM", Locale.getDefault()).format(now.getTime()).toUpperCase(Locale.getDefault()));',
-              'Locale russian = new Locale("ru", "RU");\n        date.setText(new SimpleDateFormat("EEEE  d MMMM", russian).format(now.getTime()).toUpperCase(russian));',
-          )
-          source = source.replace("i == dock.size() - 1 ?", "i == Math.max(dock.size(), cols) - 1 ?")
-          source = source.replace("        LinearLayout row = null;", """        if (!dock.isEmpty()) {
-                      for (int i = dock.size(); i < cols; i++) {
-                          LinearLayout.LayoutParams slot = new LinearLayout.LayoutParams(0, 1, 1f);
-                          slot.setMargins(dp(10), 0, i == cols - 1 ? 0 : dp(10), 0);
-                          dockRow.addView(new View(this), slot);
-                      }
-                  }
-                  LinearLayout row = null;""")
-          source = source.replace("i < dockRow.getChildCount()", "i < dockCards.size()")
-          source = source.replace("View t = dockRow.getChildAt(i)", "View t = dockCards.get(i)")
-          activity.write_text(source, encoding="utf-8")
-
-          build = Path("launcher/build-windows.sh")
-          source = build.read_text(encoding="utf-8")
-          if "javac -nowarn" not in source:
-              raise SystemExit("Unexpected javac command")
-          build.write_text(source.replace("javac -nowarn", "javac -encoding UTF-8 -nowarn"), encoding="utf-8")
-          PY
-
-      - name: Build APK
-        shell: bash
-        run: |
-          python -m venv tools/venv
-          bash launcher/build-windows.sh --build
+          mkdir -p dist
+          if [[ -n "$TVHOME_KEYSTORE_B64" ]]; then
+            umask 077
+            trap 'rm -f launcher/debug.keystore' EXIT
+            printf '%s' "$TVHOME_KEYSTORE_B64" | base64 --decode > launcher/debug.keystore
+            bash launcher/build-and-install.sh --build
+            "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --min-sdk-version 21 --verbose launcher/build/tvhome.apk
+            cp launcher/build/tvhome.apk dist/tvhome-universal.apk
+          else
+            bash launcher/build-and-install.sh --build-unsigned
+            cp launcher/build/tvhome-unsigned.apk dist/
+          fi
 
       - uses: actions/upload-artifact@v4
         with:
-          name: tv-home-kivi-ru
-          path: launcher/build/tvhome.apk
+          name: tvhome-universal
+          path: dist/*.apk
           if-no-files-found: error
+
+  release:
+    if: inputs.publish
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: tvhome-universal
+          path: dist
+      - name: Publish signed update
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test -f dist/tvhome-universal.apk || { echo "Existing signing key required"; exit 1; }
+          version=$(python3 -c 'from xml.etree import ElementTree as ET; print(ET.parse("launcher/AndroidManifest.xml").getroot().attrib["{http://schemas.android.com/apk/res/android}versionCode"])')
+          gh release create "tvhome-$version" dist/tvhome-universal.apk --target "$GITHUB_SHA" --title "ТВ Главная — сборка $version" --generate-notes

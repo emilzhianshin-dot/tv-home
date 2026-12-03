@@ -1,7 +1,5 @@
 package com.mihir.tvhome;
 
-import android.animation.ArgbEvaluator;
-import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.content.BroadcastReceiver;
 import android.content.ComponentName;
@@ -18,6 +16,7 @@ import android.graphics.Color;
 import android.graphics.Outline;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
+import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.media.tv.TvContract;
 import android.media.tv.TvInputInfo;
@@ -34,10 +33,9 @@ import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewOutlineProvider;
-import android.view.animation.DecelerateInterpolator;
-import android.view.animation.OvershootInterpolator;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
+import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.PopupWindow;
 import android.widget.TextView;
@@ -48,22 +46,19 @@ import java.util.Arrays;
 import java.util.Calendar;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Set;
 
 /**
  * Apple TV style home screen: clock top-left, pills top-right, the focused dock app's name over an
- * ambient glow, a dock of pinned apps, and every other app in a grid that scrolls up on Down.
+ * ambient glow, a dock of pinned apps, and a separate app grid.
  * Plain framework views only (no AndroidX), no network, no background work.
  */
 public class MainActivity extends Activity {
 
-    // Dock, hidden apps, Live TV and grid width come from res/values/config.xml.
+    // Favorites are stored in the same preferences as the Android 7 launcher.
     private String[] dockApps;
-    private final Set<String> hidden = new HashSet<>();
     private String liveTvPkg, inputPickerPkg;
     private int cols;
 
@@ -71,9 +66,12 @@ public class MainActivity extends Activity {
         String pkg, label;
         ComponentName component;
         Drawable art;
-        boolean isBanner;
+        boolean tvApp;
         int color;
     }
+
+    /** App to focus after the next buildApps(), so a pinned or moved tile keeps focus. */
+    private String focusPkg;
 
     private final Map<String, Integer> colorCache = new HashMap<>();
     private final List<View> dockCards = new ArrayList<>();
@@ -87,6 +85,12 @@ public class MainActivity extends Activity {
     private View glow;
     private ImageView wallBack, wallFront;
     private View gridShade;
+    private TextView allAppsButton;
+    private boolean showingAllApps;
+    private boolean lightMode;
+    private int wallpaperRequest;
+    private int tileWidth, tileHeight;
+    private List<App> installedApps;
     private String[] wallpapers = new String[0];
     private int wallIndex = -1;
     private long wallChangedAt;
@@ -95,9 +99,7 @@ public class MainActivity extends Activity {
     static final long WALLPAPER_INTERVAL_MS = 10 * 60 * 1000;
     private TextView greeting, clock, ampm, date, title, wifiPill, appsLabel;
     private int glowColor = 0xFF3A3A3A;
-    private ValueAnimator glowAnim;
     private int lastFocusedId = View.NO_ID;
-    private boolean firstShow = true;
     private int packageSeq;
     private PopupWindow inputsPopup;
 
@@ -105,7 +107,7 @@ public class MainActivity extends Activity {
         @Override public void onReceive(Context c, Intent i) { updateClock(); updateWifi(); }
     };
     private final BroadcastReceiver packages = new BroadcastReceiver() {
-        @Override public void onReceive(Context c, Intent i) { buildApps(); }
+        @Override public void onReceive(Context c, Intent i) { installedApps = null; colorCache.clear(); buildApps(); }
     };
 
     // ---------------------------------------------------------------- lifecycle
@@ -113,15 +115,21 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
-        dockApps = getResources().getStringArray(R.array.dock_apps);
-        hidden.addAll(Arrays.asList(getResources().getStringArray(R.array.hidden_apps)));
-        hidden.add(getPackageName());
+        // The dock edited from the long-press menu wins over config.xml.
+        String saved = getPreferences(MODE_PRIVATE).getString("dock", null);
+        dockApps = saved != null ? (saved.isEmpty() ? new String[0] : saved.split(","))
+                : new String[0];
         liveTvPkg = getString(R.string.live_tv_package);
         inputPickerPkg = getString(R.string.input_picker_package);
-        cols = getResources().getInteger(R.integer.columns);
+        cols = Math.max(2, Math.min(getResources().getInteger(R.integer.columns),
+                (getResources().getDisplayMetrics().widthPixels - dp(136)) / dp(105)));
+        int width = getResources().getDisplayMetrics().widthPixels;
+        tileWidth = Math.max(1, (width - dp(136) - dp(16) * cols) / cols);
+        tileHeight = Math.max(1, tileWidth * 9 / 16);
         getWindow().getDecorView().setSystemUiVisibility(
                 View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
                         | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
+        lightMode = LauncherSettings.light(this);
         setContentView(buildUi());
         buildApps();
 
@@ -130,28 +138,56 @@ public class MainActivity extends Activity {
         pf.addAction(Intent.ACTION_PACKAGE_REMOVED);
         pf.addAction(Intent.ACTION_PACKAGE_CHANGED);
         pf.addDataScheme("package");
-        registerReceiver(packages, pf);
+        registerSystemReceiver(packages, pf);
     }
 
     @Override
     protected void onResume() {
         super.onResume();
+        boolean light = LauncherSettings.light(this);
+        if (light != lightMode) {
+            lightMode = light;
+            wallIndex = -1;
+            wallpaperRequest++;
+            wallBack.setImageDrawable(null);
+            wallFront.setImageDrawable(null);
+            installedApps = null;
+            colorCache.clear();
+            buildApps();
+        }
+        UpdateActivity.checkIfEnabled(this);
         IntentFilter tf = new IntentFilter(Intent.ACTION_TIME_TICK);
         tf.addAction(Intent.ACTION_TIME_CHANGED);
         tf.addAction(Intent.ACTION_TIMEZONE_CHANGED);
         tf.addAction(WifiManager.NETWORK_STATE_CHANGED_ACTION);
-        registerReceiver(tick, tf);
+        registerSystemReceiver(tick, tf);
         updateClock();
         updateWifi();
         View last = lastFocusedId == View.NO_ID ? null : findViewById(lastFocusedId);
-        if (last == null && !dockCards.isEmpty()) last = dockCards.get(0);
+        if (last == null && !showingAllApps) last = dockCards.isEmpty() ? allAppsButton : dockCards.get(0);
         if (last != null) last.requestFocus();
         // Catch installs/removals that happened while another app was in front.
-        if (getPackageManager().getChangedPackages(packageSeq) != null) buildApps();
-        if (firstShow) { firstShow = false; playEntrance(); }
+        // getChangedPackages is API 26+; on older TVs the package receiver alone keeps the list fresh.
+        if (android.os.Build.VERSION.SDK_INT >= 26 && getPackageManager().getChangedPackages(packageSeq) != null) {
+            installedApps = null;
+            colorCache.clear();
+            buildApps();
+        }
+
         // New photo on return if the current one has been up for the full interval.
-        if (wallIndex < 0 || SystemClock.elapsedRealtime() - wallChangedAt >= WALLPAPER_INTERVAL_MS) nextWallpaper();
-        else scheduleWallpaper(WALLPAPER_INTERVAL_MS - (SystemClock.elapsedRealtime() - wallChangedAt));
+        if (wallIndex < 0 || (!lightMode && SystemClock.elapsedRealtime() - wallChangedAt >= WALLPAPER_INTERVAL_MS)) {
+            nextWallpaper();
+        } else if (!lightMode) {
+            scheduleWallpaper(WALLPAPER_INTERVAL_MS - (SystemClock.elapsedRealtime() - wallChangedAt));
+        }
+    }
+
+    private void registerSystemReceiver(BroadcastReceiver receiver, IntentFilter filter) {
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            registerReceiver(receiver, filter);
+        }
     }
 
     @Override
@@ -171,16 +207,23 @@ public class MainActivity extends Activity {
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
-        // Home pressed while already home: jump back to the first dock app.
         if (inputsPopup != null) inputsPopup.dismiss();
-        if (!dockCards.isEmpty()) dockCards.get(0).requestFocus();
-        scroll.smoothScrollTo(0, 0);
+        showAppScreen(false);
     }
 
-    @Override
-    public void onBackPressed() {
-        // Home has nowhere to go back to; Back from the grid returns to the dock.
-        if (scroll.getScrollY() > 0 && !dockCards.isEmpty()) dockCards.get(0).requestFocus();
+    @Override public void onBackPressed() {
+        if (showingAllApps) showAppScreen(false);
+    }
+
+    private void showAppScreen(boolean show) {
+        showingAllApps = show;
+        hero.setVisibility(show ? View.GONE : View.VISIBLE);
+        appsLabel.setVisibility(show ? View.VISIBLE : View.GONE);
+        grid.setVisibility(show ? View.VISIBLE : View.GONE);
+        scroll.scrollTo(0, 0);
+        View target = show ? (gridCards.isEmpty() ? appsLabel : gridCards.get(0)) : allAppsButton;
+        fadeGlow(show ? 0.35f : 1f);
+        target.requestFocus();
     }
 
     // ---------------------------------------------------------------- layout
@@ -254,17 +297,32 @@ public class MainActivity extends Activity {
         band.setColor(0x1FFFFFFF);
         band.setStroke(dp(1), 0x14FFFFFF);
         dockRow.setBackground(band);
-        bottom.addView(dockRow, new LinearLayout.LayoutParams(-1, -2));
+        LinearLayout dockBar = new LinearLayout(this);
+        dockBar.setGravity(Gravity.CENTER_VERTICAL);
+        bottom.addView(dockBar, new LinearLayout.LayoutParams(-1, -2));
+        HorizontalScrollView favorites = new HorizontalScrollView(this);
+        favorites.setHorizontalScrollBarEnabled(false);
+        favorites.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        favorites.addView(dockRow, new FrameLayout.LayoutParams(-2, -2));
+        dockBar.addView(favorites, new LinearLayout.LayoutParams(0, -2, 1f));
+        allAppsButton = pill("", R.drawable.ic_apps);
+        allAppsButton.setContentDescription("Все приложения");
+        allAppsButton.setOnClickListener(v -> showAppScreen(true));
+        dockBar.addView(allAppsButton, llp(dp(48), dp(48), dp(10), 0, 0, 0));
 
         appsLabel = text(11, "sans-serif-medium", 0x99FFFFFF);
-        appsLabel.setText("ALL APPS");
+        appsLabel.setText("Все приложения");
+        appsLabel.setFocusable(true);
+        appsLabel.setId(View.generateViewId());
+        appsLabel.setVisibility(View.GONE);
         appsLabel.setLetterSpacing(0.22f);
-        content.addView(appsLabel, llp(-2, -2, dp(68), dp(8), 0, dp(18)));
+        content.addView(appsLabel, llp(-2, -2, dp(68), dp(36), 0, dp(18)));
 
         grid = new LinearLayout(this);
         grid.setOrientation(LinearLayout.VERTICAL);
         grid.setClipChildren(false);
         grid.setClipToPadding(false);
+        grid.setVisibility(View.GONE);
         content.addView(grid, llp(-1, -2, dp(68), 0, dp(68), dp(160)));
         return root;
     }
@@ -301,12 +359,12 @@ public class MainActivity extends Activity {
         LinearLayout right = new LinearLayout(this);
         right.setGravity(Gravity.CENTER_VERTICAL);
         right.setClipChildren(false);
-        TextView inputs = pill("Inputs", "⇥");
+        TextView inputs = pill("Входы", R.drawable.ic_inputs);
         inputs.setOnClickListener(v -> showInputs(v));
-        wifiPill = pill("Wi-Fi", "◉");
+        wifiPill = pill("Wi-Fi", R.drawable.ic_wifi);
         wifiPill.setOnClickListener(v -> launch(new Intent(Settings.ACTION_WIFI_SETTINGS)));
-        TextView settings = pill("Settings", "⚙");
-        settings.setOnClickListener(v -> launch(new Intent(Settings.ACTION_SETTINGS)));
+        TextView settings = pill("Настройки", R.drawable.ic_settings);
+        settings.setOnClickListener(v -> startActivity(new Intent(this, LauncherSettings.class)));
         for (TextView p : new TextView[]{inputs, wifiPill, settings}) {
             right.addView(p, llp(-2, dp(30), dp(10), 0, 0, 0));
             pills.add(p);
@@ -315,9 +373,15 @@ public class MainActivity extends Activity {
         return header;
     }
 
-    private TextView pill(String label, String glyph) {
+    private TextView pill(String label, int icon) {
         TextView p = text(11, "sans-serif-medium", 0xE6FFFFFF);
-        p.setText(glyph + "  " + label);
+        p.setText(label);
+        Drawable graphic = getDrawable(icon).mutate();
+        int size = dp(label.isEmpty() ? 20 : 14);
+        graphic.setBounds(0, 0, size, size);
+        p.setCompoundDrawables(graphic, null, null, null);
+        p.setCompoundDrawablePadding(dp(6));
+        graphic.setTint(0xE6FFFFFF);
         p.setGravity(Gravity.CENTER);
         p.setPadding(dp(14), 0, dp(14), 0);
         p.setFocusable(true);
@@ -330,8 +394,7 @@ public class MainActivity extends Activity {
         p.setOnFocusChangeListener((v, has) -> {
             bg.setColor(has ? 0xF2FFFFFF : 0x66000000);
             ((TextView) v).setTextColor(has ? 0xFF111111 : 0xE6FFFFFF);
-            v.animate().scaleX(has ? 1.08f : 1f).scaleY(has ? 1.08f : 1f)
-                    .setInterpolator(new OvershootInterpolator(2f)).setDuration(220).start();
+            graphic.setTint(has ? 0xFF111111 : 0xE6FFFFFF);
             if (has) { lastFocusedId = v.getId(); scroll.smoothScrollTo(0, 0); fadeGlow(1f); }
         });
         return p;
@@ -339,42 +402,55 @@ public class MainActivity extends Activity {
 
     // ---------------------------------------------------------------- apps
 
-    private void buildApps() {
+    private List<App> loadApps() {
         PackageManager pm = getPackageManager();
-        android.content.pm.ChangedPackages changed = pm.getChangedPackages(packageSeq);
-        if (changed != null) packageSeq = changed.getSequenceNumber();
-        Intent q = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LEANBACK_LAUNCHER);
+        if (android.os.Build.VERSION.SDK_INT >= 26) {
+            android.content.pm.ChangedPackages changed = pm.getChangedPackages(packageSeq);
+            if (changed != null) packageSeq = changed.getSequenceNumber();
+        }
+        // TV apps first; phone-style apps (LAUNCHER only, e.g. salom.tv mobile) fill in after them.
+        List<ResolveInfo> found = new ArrayList<>(pm.queryIntentActivities(
+                new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LEANBACK_LAUNCHER), PackageManager.GET_RESOLVED_FILTER));
+        found.addAll(pm.queryIntentActivities(
+                new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0));
         Map<String, App> byPkg = new HashMap<>();
-        for (ResolveInfo ri : pm.queryIntentActivities(q, 0)) {
+        for (ResolveInfo ri : found) {
             ActivityInfo ai = ri.activityInfo;
-            if (hidden.contains(ai.packageName) || byPkg.containsKey(ai.packageName)) continue;
+            if (getPackageName().equals(ai.packageName) || byPkg.containsKey(ai.packageName)) continue;
             App a = new App();
             a.pkg = ai.packageName;
             a.label = String.valueOf(ri.loadLabel(pm));
             a.component = new ComponentName(ai.packageName, ai.name);
-            Drawable banner = ai.loadBanner(pm);
-            if (banner == null) banner = ai.applicationInfo.loadBanner(pm);
-            a.isBanner = banner != null;
-            a.art = banner != null ? banner : ri.loadIcon(pm);
+            a.art = compactIcon(ri.loadIcon(pm));
+            a.tvApp = ri.filter != null && ri.filter.hasCategory(Intent.CATEGORY_LEANBACK_LAUNCHER);
             a.color = sampleColor(a.pkg, a.art);
             byPkg.put(a.pkg, a);
         }
 
-        List<App> dock = new ArrayList<>();
-        for (String p : dockApps) if (byPkg.containsKey(p)) dock.add(byPkg.remove(p));
-        List<App> rest = new ArrayList<>(byPkg.values());
-        Collections.sort(rest, (x, y) -> x.label.compareToIgnoreCase(y.label));
+        List<App> apps = new ArrayList<>(byPkg.values());
+        Collections.sort(apps, (x, y) -> x.label.compareToIgnoreCase(y.label));
+        return apps;
+    }
 
+    private void buildApps() {
+        View focused = getCurrentFocus();
+        String selected = focusPkg;
+        if (selected == null && focused != null && focused.getTag() instanceof App) {
+            selected = ((App) focused.getTag()).pkg;
+        }
+        focusPkg = null;
+        if (installedApps == null) installedApps = loadApps();
+        List<App> dock = new ArrayList<>();
+        for (String pkg : dockApps) {
+            for (App app : installedApps) if (pkg.equals(app.pkg)) { dock.add(app); break; }
+        }
+        List<App> rest = installedApps;
         dockRow.removeAllViews();
         grid.removeAllViews();
         dockCards.clear();
         gridCards.clear();
-
-        for (int i = 0; i < dock.size(); i++) {
-            View tile = tile(dock.get(i), true);
-            LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, -2, 1f);
-            p.setMargins(i == 0 ? 0 : dp(10), 0, i == dock.size() - 1 ? 0 : dp(10), 0);
-            dockRow.addView(tile, p);
+        for (App app : dock) {
+            dockRow.addView(tile(app, true), llp(tileWidth, -2, dp(8), 0, dp(8), 0));
         }
 
         LinearLayout row = null;
@@ -386,23 +462,19 @@ public class MainActivity extends Activity {
                 grid.addView(row, llp(-1, -2, 0, 0, 0, dp(26)));
             }
             View tile = tile(rest.get(i), false);
-            LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, -2, 1f);
-            p.setMargins(i % cols == 0 ? 0 : dp(10), 0, i % cols == cols - 1 ? 0 : dp(10), 0);
-            row.addView(tile, p);
+            row.addView(tile, llp(tileWidth, -2, dp(8), 0, dp(8), 0));
         }
-        // Pad the last row so tiles keep their width.
-        if (row != null) for (int i = rest.size() % cols; i != 0 && i < cols; i++) {
-            LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, 1, 1f);
-            p.setMargins(dp(10), 0, i == cols - 1 ? 0 : dp(10), 0);
-            row.addView(new View(this), p);
-        }
-        appsLabel.setVisibility(rest.isEmpty() ? View.GONE : View.VISIBLE);
         wireFocus();
-
-        if (!dock.isEmpty()) { title.setText(dock.get(0).label); setGlow(dock.get(0).color); }
-        View last = lastFocusedId == View.NO_ID ? null : findViewById(lastFocusedId);
-        if (last != null) last.requestFocus();
-        else if (!dockCards.isEmpty()) dockCards.get(0).requestFocus();
+        title.setText(dock.isEmpty() ? "" : dock.get(0).label);
+        View target = showingAllApps ? (gridCards.isEmpty() ? appsLabel : gridCards.get(0))
+                : (dockCards.isEmpty() ? allAppsButton : dockCards.get(0));
+        for (View card : showingAllApps ? gridCards : dockCards) {
+            if (((App) card.getTag()).pkg.equals(selected)) {
+                target = card;
+                break;
+            }
+        }
+        target.requestFocus();
     }
 
     /** A 16:9 card with the app's banner; the name shows under it while focused. */
@@ -412,7 +484,7 @@ public class MainActivity extends Activity {
         box.setClipChildren(false);
         box.setClipToPadding(false);
 
-        FrameLayout card = new AspectFrame(this);
+        FrameLayout card = new FrameLayout(this);
         card.setId(View.generateViewId());
         card.setFocusable(true);
         card.setClickable(true);
@@ -424,19 +496,14 @@ public class MainActivity extends Activity {
             }
         });
         GradientDrawable bg = new GradientDrawable();
-        bg.setColor(app.isBanner ? 0xFF1C1C1E : darken(app.color, 0.45f));
+        bg.setColor(darken(app.color, 0.45f));
         card.setBackground(bg);
 
         ImageView img = new ImageView(this);
-        img.setImageDrawable(app.art);
-        if (app.isBanner) {
-            img.setScaleType(ImageView.ScaleType.CENTER_CROP);
-            card.addView(img, new FrameLayout.LayoutParams(-1, -1));
-        } else {
-            img.setScaleType(ImageView.ScaleType.FIT_CENTER);
-            card.addView(img, new FrameLayout.LayoutParams(-1, -1));
-            img.setPadding(dp(22), dp(14), dp(22), dp(14));
-        }
+        img.setImageDrawable(app.art.getConstantState().newDrawable(getResources()).mutate());
+        img.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        img.setPadding(dp(12), dp(8), dp(12), dp(8));
+        card.addView(img, new FrameLayout.LayoutParams(-1, -1));
 
         // Focus ring and sheen, drawn above the art.
         GradientDrawable ring = new GradientDrawable();
@@ -449,37 +516,30 @@ public class MainActivity extends Activity {
         shine.setAlpha(0f);
         card.addView(shine, new FrameLayout.LayoutParams(-1, -1));
 
-        box.addView(card, new LinearLayout.LayoutParams(-1, -2));
+        box.addView(card, new LinearLayout.LayoutParams(-1, tileHeight));
 
         TextView label = text(11, "sans-serif-medium", Color.WHITE);
         label.setText(app.label);
         label.setSingleLine(true);
         label.setGravity(Gravity.CENTER);
-        label.setAlpha(0f);
+        label.setEllipsize(android.text.TextUtils.TruncateAt.END);
         if (!inDock) box.addView(label, llp(-1, -2, 0, dp(10), 0, 0));
 
         card.setOnClickListener(v -> launch(new Intent(Intent.ACTION_MAIN)
-                .addCategory(Intent.CATEGORY_LEANBACK_LAUNCHER)
+                .addCategory(app.tvApp ? Intent.CATEGORY_LEANBACK_LAUNCHER : Intent.CATEGORY_LAUNCHER)
                 .setComponent(app.component)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)));
         card.setOnFocusChangeListener((v, has) -> {
-            float s = has ? (inDock ? 1.12f : 1.1f) : 1f;
-            v.animate().scaleX(s).scaleY(s).translationZ(has ? dp(14) : 0)
-                    .setInterpolator(has ? new OvershootInterpolator(1.8f) : new DecelerateInterpolator())
-                    .setDuration(has ? 320 : 200).start();
-            shine.animate().alpha(has ? 1f : 0f).setDuration(160).start();
-            label.animate().alpha(has ? 1f : 0f).translationY(has ? dp(4) : 0).setDuration(200).start();
+            shine.setAlpha(has ? 1f : 0f);
             if (!has) return;
             lastFocusedId = v.getId();
             if (inDock) {
                 title.setText(app.label);
-                title.animate().alpha(1f).setDuration(200).start();
-                animateGlow(app.color);
+                setGlow(app.color);
                 fadeGlow(1f);
                 scroll.smoothScrollTo(0, 0);
             } else {
                 fadeGlow(0.35f);
-                title.animate().alpha(0f).setDuration(200).start();
                 scrollToRow(box);
             }
         });
@@ -496,22 +556,24 @@ public class MainActivity extends Activity {
             p.setNextFocusLeftId(i == 0 ? p.getId() : pills.get(i - 1).getId());
             p.setNextFocusRightId(i == pills.size() - 1 ? p.getId() : pills.get(i + 1).getId());
             p.setNextFocusUpId(p.getId());
-            p.setNextFocusDownId(d > 0 ? dockCards.get(Math.min(d - 1, d / 2)).getId() : p.getId());
+            p.setNextFocusDownId(d > 0 ? dockCards.get(Math.min(d - 1, d / 2)).getId() : allAppsButton.getId());
         }
         int topId = pills.get(0).getId();
+        allAppsButton.setNextFocusUpId(topId);
+        allAppsButton.setNextFocusLeftId(d == 0 ? allAppsButton.getId() : dockCards.get(d - 1).getId());
         for (int i = 0; i < d; i++) {
             View c = dockCards.get(i);
             c.setNextFocusUpId(topId);
             c.setNextFocusLeftId(i == 0 ? c.getId() : dockCards.get(i - 1).getId());
-            c.setNextFocusRightId(i == d - 1 ? c.getId() : dockCards.get(i + 1).getId());
-            c.setNextFocusDownId(g > 0 ? gridCards.get(Math.min(i, g - 1)).getId() : c.getId());
+            c.setNextFocusRightId(i == d - 1 ? allAppsButton.getId() : dockCards.get(i + 1).getId());
+            c.setNextFocusDownId(c.getId());
         }
         int lastRow = (g - 1) / cols;
         for (int j = 0; j < g; j++) {
             View c = gridCards.get(j);
             int r = j / cols, col = j % cols;
             c.setNextFocusUpId(r == 0
-                    ? (d > 0 ? dockCards.get(Math.min(col, d - 1)).getId() : topId)
+                    ? c.getId()
                     : gridCards.get(j - cols).getId());
             c.setNextFocusDownId(j + cols < g ? gridCards.get(j + cols).getId()
                     : r < lastRow ? gridCards.get(g - 1).getId() : c.getId());
@@ -524,34 +586,24 @@ public class MainActivity extends Activity {
         View row = (View) tileBox.getParent();
         int y = grid.getTop() + row.getTop();
         int screenH = getResources().getDisplayMetrics().heightPixels;
-        // First grid row: slide the dock band up to the top edge; later rows centre on screen.
-        View band = (View) dockRow.getParent();
-        int target = grid.indexOfChild(row) == 0
-                ? hero.getTop() + band.getTop() + dockRow.getTop() - dp(22)
-                : y - (int) (screenH * 0.42f);
+        int target = y - (int) (screenH * 0.32f);
         int max = Math.max(0, content.getHeight() - scroll.getHeight());
-        scroll.smoothScrollTo(0, Math.max(0, Math.min(target, max)));
+        int position = Math.max(0, Math.min(target, max));
+        if (lightMode) scroll.scrollTo(0, position);
+        else scroll.smoothScrollTo(0, position);
     }
 
     // ---------------------------------------------------------------- inputs
 
     private void showInputs(View anchor) {
-        LinearLayout list = new LinearLayout(this);
-        list.setOrientation(LinearLayout.VERTICAL);
-        list.setPadding(dp(8), dp(8), dp(8), dp(8));
-        GradientDrawable bg = new GradientDrawable();
-        bg.setCornerRadius(dp(16));
-        bg.setColor(0xF02A2A2E);
-        bg.setStroke(dp(1), 0x26FFFFFF);
-        list.setBackground(bg);
-
-        PopupWindow pw = new PopupWindow(list, dp(200), -2, true);
         List<TextView> rows = new ArrayList<>();
 
         TvInputManager tim = (TvInputManager) getSystemService(TV_INPUT_SERVICE);
         List<TvInputInfo> inputs = new ArrayList<>();
-        if (tim != null) for (TvInputInfo t : tim.getTvInputList()) {
-            if (t.isPassthroughInput() && !t.isHidden(this)) inputs.add(t);
+        // Only list HDMI etc. when a real TV app handles passthrough URIs; on some sets nothing does and
+        // a file manager's catch-all content:// filter would grab the tap instead.
+        if (tim != null && canOpenPassthrough()) for (TvInputInfo t : tim.getTvInputList()) {
+            if (t.isPassthroughInput() && (android.os.Build.VERSION.SDK_INT < 24 || !t.isHidden(this))) inputs.add(t);
         }
         Collections.sort(inputs, (x, y) -> inputLabel(x).compareToIgnoreCase(inputLabel(y)));
         for (TvInputInfo t : inputs) {
@@ -561,10 +613,52 @@ public class MainActivity extends Activity {
                 if (!launch(i)) openPackage(inputPickerPkg);
             }));
         }
-        if (isInstalled(liveTvPkg)) rows.add(inputRow("Live TV", () -> openPackage(liveTvPkg)));
-        if (inputs.isEmpty() && isInstalled(inputPickerPkg)) rows.add(inputRow("All sources…", () -> openPackage(inputPickerPkg)));
+        if (isInstalled(liveTvPkg)) rows.add(inputRow("Эфирное ТВ", () -> openPackage(liveTvPkg)));
+        if (inputs.isEmpty() && isInstalled(inputPickerPkg)) rows.add(inputRow("Все источники…", () -> openPackage(inputPickerPkg)));
 
-        if (rows.isEmpty()) rows.add(inputRow("Settings", () -> launch(new Intent(Settings.ACTION_SETTINGS))));
+        if (rows.isEmpty()) rows.add(inputRow("Настройки", this::openSettings));
+        showMenu(anchor, rows, dp(200));
+    }
+
+    /** Long-press menu for a tile: pin to / remove from the dock, move within it, uninstall. */
+    private void showAppMenu(View card, App app) {
+        List<String> dock = new ArrayList<>();
+        dock.addAll(Arrays.asList(dockApps));
+        int at = dock.indexOf(app.pkg);
+        List<TextView> rows = new ArrayList<>();
+        if (at < 0) {
+            rows.add(inputRow("Добавить в избранное", () -> { dock.add(app.pkg); saveDock(dock, app.pkg); }));
+        } else {
+            if (at > 0) rows.add(inputRow("Сдвинуть влево", () -> {
+                Collections.swap(dock, at, at - 1); saveDock(dock, app.pkg);
+            }));
+            if (at < dock.size() - 1) rows.add(inputRow("Сдвинуть вправо", () -> {
+                Collections.swap(dock, at, at + 1); saveDock(dock, app.pkg);
+            }));
+            rows.add(inputRow("Убрать из избранного", () -> { dock.remove(app.pkg); saveDock(dock, app.pkg); }));
+        }
+        showMenu(card, rows, dp(240));
+    }
+
+    private void saveDock(List<String> dock, String focus) {
+        dockApps = dock.toArray(new String[0]);
+        getPreferences(MODE_PRIVATE).edit().putString("dock", android.text.TextUtils.join(",", dock)).apply();
+        focusPkg = focus;
+        buildApps();
+    }
+
+    /** A focusable dropdown of rows under the anchor; each row's tag is the Runnable it runs. */
+    private void showMenu(View anchor, List<TextView> rows, int width) {
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        list.setPadding(dp(8), dp(8), dp(8), dp(8));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(16));
+        bg.setColor(0xF02A2A2E);
+        bg.setStroke(dp(1), 0x26FFFFFF);
+        list.setBackground(bg);
+
+        PopupWindow pw = new PopupWindow(list, width, -2, true);
         for (TextView r : rows) {
             r.setOnClickListener(v -> { pw.dismiss(); ((Runnable) v.getTag()).run(); });
             list.addView(r, new LinearLayout.LayoutParams(-1, dp(36)));
@@ -580,12 +674,31 @@ public class MainActivity extends Activity {
         pw.setElevation(dp(16));
         pw.setOnDismissListener(() -> { inputsPopup = null; anchor.requestFocus(); });
         inputsPopup = pw;
-        pw.showAsDropDown(anchor, 0, dp(8), Gravity.START);
+        // Open upwards when there's no room below (dock tiles sit at the bottom edge).
+        list.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+        int[] at = new int[2];
+        anchor.getLocationOnScreen(at);
+        int below = getResources().getDisplayMetrics().heightPixels - (at[1] + anchor.getHeight());
+        int yoff = below >= list.getMeasuredHeight() + dp(16) ? dp(8)
+                : -(anchor.getHeight() + list.getMeasuredHeight() + dp(8));
+        pw.showAsDropDown(anchor, 0, yoff, Gravity.START);
         rows.get(0).requestFocus();
     }
 
+    private boolean canOpenPassthrough() {
+        Intent probe = new Intent(Intent.ACTION_VIEW, TvContract.buildChannelUriForPassthroughInput("probe"));
+        for (ResolveInfo ri : getPackageManager().queryIntentActivities(probe, PackageManager.GET_RESOLVED_FILTER)) {
+            if (ri.filter == null) continue;
+            for (int i = 0; i < ri.filter.countDataAuthorities(); i++) {
+                if (TvContract.AUTHORITY.equals(ri.filter.getDataAuthority(i).getHost())) return true;
+            }
+        }
+        return false;
+    }
+
     private String inputLabel(TvInputInfo t) {
-        CharSequence c = t.loadCustomLabel(this);
+        CharSequence c = android.os.Build.VERSION.SDK_INT >= 24 ? t.loadCustomLabel(this) : null;
         if (c == null || c.length() == 0) c = t.loadLabel(this);
         return String.valueOf(c);
     }
@@ -614,11 +727,12 @@ public class MainActivity extends Activity {
     private void updateClock() {
         Calendar now = Calendar.getInstance();
         int h = now.get(Calendar.HOUR_OF_DAY);
-        greeting.setText(h < 5 ? "GOOD NIGHT" : h < 12 ? "GOOD MORNING" : h < 17 ? "GOOD AFTERNOON" : "GOOD EVENING");
+        greeting.setText(h < 5 ? "ДОБРОЙ НОЧИ" : h < 12 ? "ДОБРОЕ УТРО" : h < 17 ? "ДОБРЫЙ ДЕНЬ" : "ДОБРЫЙ ВЕЧЕР");
         boolean is24 = android.text.format.DateFormat.is24HourFormat(this);
         clock.setText(new SimpleDateFormat(is24 ? "H:mm" : "h:mm", Locale.getDefault()).format(now.getTime()));
         ampm.setText(is24 ? "" : (h < 12 ? "AM" : "PM"));
-        date.setText(new SimpleDateFormat("EEEE  d MMMM", Locale.getDefault()).format(now.getTime()).toUpperCase(Locale.getDefault()));
+        Locale russian = new Locale("ru", "RU");
+        date.setText(new SimpleDateFormat("EEEE  d MMMM", russian).format(now.getTime()).toUpperCase(russian));
     }
 
     private void updateWifi() {
@@ -628,10 +742,10 @@ public class MainActivity extends Activity {
             if (wm != null && wm.getConnectionInfo() != null) {
                 String s = wm.getConnectionInfo().getSSID();
                 if (s != null && !s.contains("unknown ssid")) name = s.replace("\"", "");
-                if (wm.getConnectionInfo().getNetworkId() == -1) name = "Offline";
+                if (wm.getConnectionInfo().getNetworkId() == -1) name = "Нет сети";
             }
         } catch (SecurityException ignored) { }
-        wifiPill.setText("◉  " + name);
+        wifiPill.setText(name);
     }
 
     // ---------------------------------------------------------------- glow
@@ -646,18 +760,9 @@ public class MainActivity extends Activity {
         glow.setBackground(g);
     }
 
-    private void animateGlow(int to) {
-        if (glowAnim != null) glowAnim.cancel();
-        glowAnim = ValueAnimator.ofObject(new ArgbEvaluator(), glowColor, to);
-        glowAnim.setDuration(450);
-        glowAnim.addUpdateListener(a -> setGlow((int) a.getAnimatedValue()));
-        glowAnim.start();
-    }
-
     private void fadeGlow(float alpha) {
-        glow.animate().alpha(alpha).setDuration(300).start();
-        // The grid sits over the photo's busiest middle part, so dim it while browsing apps.
-        gridShade.animate().alpha(alpha < 1f ? 1f : 0f).setDuration(300).start();
+        glow.setAlpha(alpha);
+        gridShade.setAlpha(alpha < 1f ? 1f : 0f);
     }
 
     // ---------------------------------------------------------------- wallpaper
@@ -672,26 +777,46 @@ public class MainActivity extends Activity {
     private void nextWallpaper() {
         handler.removeCallbacks(rotateWallpaper);
         if (wallpapers.length == 0) return;
-        if (wallIndex < 0) wallIndex = getPreferences(MODE_PRIVATE).getInt("wallpaper", -1);
-        wallIndex = (wallIndex + 1) % wallpapers.length;
+        if (wallIndex < 0) {
+            wallIndex = Math.max(0, getPreferences(MODE_PRIVATE).getInt("wallpaper", 0)) % wallpapers.length;
+        } else {
+            wallIndex = (wallIndex + 1) % wallpapers.length;
+        }
         getPreferences(MODE_PRIVATE).edit().putInt("wallpaper", wallIndex).apply();
         wallChangedAt = SystemClock.elapsedRealtime();
         String name = "wallpapers/" + wallpapers[wallIndex];
+        int request = ++wallpaperRequest;
+        int widthLimit = lightMode ? 640 : 1280;
         new Thread(() -> {
             Bitmap bm = null;
+            BitmapFactory.Options options = new BitmapFactory.Options();
+            options.inJustDecodeBounds = true;
             try (java.io.InputStream in = getAssets().open(name)) {
-                BitmapFactory.Options o = new BitmapFactory.Options();
-                o.inPreferredConfig = Bitmap.Config.RGB_565;
-                bm = BitmapFactory.decodeStream(in, null, o);
+                BitmapFactory.decodeStream(in, null, options);
+            } catch (java.io.IOException ignored) { return; }
+            options.inJustDecodeBounds = false;
+            options.inPreferredConfig = Bitmap.Config.RGB_565;
+            options.inSampleSize = 1;
+            while (options.outWidth / options.inSampleSize > widthLimit) options.inSampleSize *= 2;
+            try (java.io.InputStream in = getAssets().open(name)) {
+                bm = BitmapFactory.decodeStream(in, null, options);
             } catch (java.io.IOException ignored) { }
             Bitmap result = bm;
-            runOnUiThread(() -> showWallpaper(result));
-        }).start();
-        scheduleWallpaper(WALLPAPER_INTERVAL_MS);
+            runOnUiThread(() -> {
+                if (request == wallpaperRequest) showWallpaper(result);
+            });
+        }, "tvhome-wallpaper").start();
+        if (!lightMode) scheduleWallpaper(WALLPAPER_INTERVAL_MS);
     }
 
     private void showWallpaper(Bitmap bm) {
         if (bm == null || isDestroyed()) return;
+        if (lightMode) {
+            wallBack.setImageDrawable(null);
+            wallFront.setAlpha(1f);
+            wallFront.setImageBitmap(bm);
+            return;
+        }
         // Swap roles: the old front becomes the back, the new photo fades in on top.
         ImageView old = wallFront;
         wallFront = wallBack;
@@ -714,7 +839,20 @@ public class MainActivity extends Activity {
         handler.postDelayed(rotateWallpaper, Math.max(1000, delay));
     }
 
-    /** Average the banner's vivid pixels, then push saturation so the glow reads as a colour. */
+    private Drawable compactIcon(Drawable original) {
+        int max = lightMode ? 80 : 144;
+        int w = original.getIntrinsicWidth();
+        int h = original.getIntrinsicHeight();
+        float ratio = (float) Math.max(1, w) / Math.max(1, h);
+        int width = ratio >= 1 ? max : Math.max(1, Math.round(max * ratio));
+        int height = ratio <= 1 ? max : Math.max(1, Math.round(max / ratio));
+        Bitmap bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+        original.setBounds(0, 0, width, height);
+        original.draw(new Canvas(bitmap));
+        return new BitmapDrawable(getResources(), bitmap);
+    }
+
+    /** Sample the app icon for the background glow. */
     private int sampleColor(String pkg, Drawable d) {
         Integer cached = colorCache.get(pkg);
         if (cached != null) return cached;
@@ -747,22 +885,6 @@ public class MainActivity extends Activity {
 
     // ---------------------------------------------------------------- entrance
 
-    private void playEntrance() {
-        View header = hero.getChildAt(0);
-        header.setAlpha(0f);
-        header.setTranslationY(-dp(12));
-        header.animate().alpha(1f).translationY(0).setDuration(500).setStartDelay(80).start();
-        title.setAlpha(0f);
-        title.animate().alpha(1f).setDuration(500).setStartDelay(200).start();
-        for (int i = 0; i < dockRow.getChildCount(); i++) {
-            View t = dockRow.getChildAt(i);
-            t.setAlpha(0f);
-            t.setTranslationY(dp(24));
-            t.animate().alpha(1f).translationY(0).setInterpolator(new DecelerateInterpolator(2f))
-                    .setDuration(450).setStartDelay(160 + i * 60L).start();
-        }
-    }
-
     // ---------------------------------------------------------------- helpers
 
     private boolean launch(Intent i) {
@@ -775,10 +897,26 @@ public class MainActivity extends Activity {
         }
     }
 
+    /**
+     * The TV's own settings, as the stock launcher opens them: the top LEANBACK_SETTINGS entry. Some boxes
+     * also ship the phone Settings app, which wins a plain ACTION_SETTINGS.
+     */
+    private void openSettings() {
+        Intent q = new Intent(Intent.ACTION_MAIN).addCategory("android.intent.category.LEANBACK_SETTINGS");
+        ResolveInfo best = null;
+        for (ResolveInfo ri : getPackageManager().queryIntentActivities(q, 0)) {
+            if (best == null || ri.priority > best.priority) best = ri;
+        }
+        if (best != null && launch(new Intent(Intent.ACTION_MAIN)
+                .setComponent(new ComponentName(best.activityInfo.packageName, best.activityInfo.name)))) return;
+        launch(new Intent(Settings.ACTION_SETTINGS));
+    }
+
+    /** pkg is a package name, or "pkg/.Activity" when the app's launch intent is the wrong screen. */
     private boolean isInstalled(String pkg) {
         if (pkg == null || pkg.isEmpty()) return false;
         try {
-            getPackageManager().getPackageInfo(pkg, 0);
+            getPackageManager().getPackageInfo(pkg.split("/")[0], 0);
             return true;
         } catch (PackageManager.NameNotFoundException e) {
             return false;
@@ -786,6 +924,10 @@ public class MainActivity extends Activity {
     }
 
     private void openPackage(String pkg) {
+        if (pkg.contains("/")) {
+            launch(new Intent(Intent.ACTION_MAIN).setComponent(ComponentName.unflattenFromString(pkg)));
+            return;
+        }
         Intent i = getPackageManager().getLeanbackLaunchIntentForPackage(pkg);
         if (i == null) i = getPackageManager().getLaunchIntentForPackage(pkg);
         if (i != null) launch(i);
@@ -823,23 +965,34 @@ public class MainActivity extends Activity {
         return Color.rgb((int) (Color.red(c) * f), (int) (Color.green(c) * f), (int) (Color.blue(c) * f));
     }
 
+    private boolean swallowOkUp;
+
     @Override
     public boolean dispatchKeyEvent(KeyEvent e) {
-        // Menu key on the remote opens the Inputs dropdown.
-        if (e.getKeyCode() == KeyEvent.KEYCODE_MENU && e.getAction() == KeyEvent.ACTION_UP && !pills.isEmpty()) {
-            showInputs(pills.get(0));
+        int key = e.getKeyCode();
+        View focused = getCurrentFocus();
+        boolean onTile = focused != null && focused.getTag() instanceof App;
+        boolean ok = key == KeyEvent.KEYCODE_DPAD_CENTER || key == KeyEvent.KEYCODE_ENTER;
+        // Holding OK on a tile opens its menu (pin, move, uninstall) instead of launching it.
+        if (ok && onTile && e.getAction() == KeyEvent.ACTION_DOWN && e.getRepeatCount() > 0) {
+            if (e.getRepeatCount() == 1) {
+                swallowOkUp = true;
+                focused.setPressed(false);
+                showAppMenu(focused, (App) focused.getTag());
+            }
+            return true;
+        }
+        if (ok && swallowOkUp && e.getAction() == KeyEvent.ACTION_UP) {
+            swallowOkUp = false;
+            return true;
+        }
+        // Menu key: the tile's menu on a tile, otherwise the Inputs dropdown.
+        if (key == KeyEvent.KEYCODE_MENU && e.getAction() == KeyEvent.ACTION_UP) {
+            if (onTile) showAppMenu(focused, (App) focused.getTag());
+            else if (!pills.isEmpty()) showInputs(pills.get(0));
             return true;
         }
         return super.dispatchKeyEvent(e);
-    }
-
-    /** 16:9 container. */
-    static final class AspectFrame extends FrameLayout {
-        AspectFrame(Context c) { super(c); }
-        @Override protected void onMeasure(int w, int h) {
-            int width = MeasureSpec.getSize(w);
-            super.onMeasure(w, MeasureSpec.makeMeasureSpec(width * 9 / 16, MeasureSpec.EXACTLY));
-        }
     }
 
     /** ScrollView that never auto-scrolls to the focused child; the activity scrolls it by row. */
