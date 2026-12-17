@@ -7,6 +7,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.ActivityInfo;
+import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.graphics.Bitmap;
@@ -16,11 +17,11 @@ import android.graphics.Color;
 import android.graphics.Outline;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
-import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.media.tv.TvContract;
 import android.media.tv.TvInputInfo;
 import android.media.tv.TvInputManager;
+import android.net.Uri;
 import android.net.wifi.WifiManager;
 import android.os.Bundle;
 import android.os.Handler;
@@ -38,7 +39,9 @@ import android.widget.ImageView;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.PopupWindow;
+import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
@@ -56,6 +59,7 @@ import java.util.Map;
  * Plain framework views only (no AndroidX), no network, no background work.
  */
 public class MainActivity extends Activity {
+    private static final int VISIBLE_FAVORITES = 4;
 
     // Favorites are stored in the same preferences as the Android 7 launcher.
     private String[] dockApps;
@@ -65,7 +69,8 @@ public class MainActivity extends Activity {
     static final class App {
         String pkg, label;
         ComponentName component;
-        Drawable art;
+        ActivityInfo activity;
+        Drawable art, icon;
         boolean tvApp;
         int color;
     }
@@ -80,16 +85,19 @@ public class MainActivity extends Activity {
 
     private HomeScrollView scroll;
     private LinearLayout content, dockRow;
+    private HorizontalScrollView favorites;
     private FrameLayout hero;
     private LinearLayout grid;
     private View glow;
     private ImageView wallBack, wallFront;
     private View gridShade;
-    private TextView allAppsButton;
+    private TextView allAppsButton, liveTvButton;
+    private App liveTvApp;
     private boolean showingAllApps;
     private boolean lightMode;
     private int wallpaperRequest;
     private int tileWidth, tileHeight;
+    private int dockTileWidth, firstVisibleFavorite;
     private List<App> installedApps;
     private String[] wallpapers = new String[0];
     private int wallIndex = -1;
@@ -107,7 +115,17 @@ public class MainActivity extends Activity {
         @Override public void onReceive(Context c, Intent i) { updateClock(); updateWifi(); }
     };
     private final BroadcastReceiver packages = new BroadcastReceiver() {
-        @Override public void onReceive(Context c, Intent i) { installedApps = null; colorCache.clear(); buildApps(); }
+        @Override public void onReceive(Context c, Intent i) {
+            if (Intent.ACTION_PACKAGE_REMOVED.equals(i.getAction())
+                    && i.getBooleanExtra(Intent.EXTRA_DATA_REMOVED, false)
+                    && !i.getBooleanExtra(Intent.EXTRA_REPLACING, false) && i.getData() != null) {
+                List<String> dock = new ArrayList<>(Arrays.asList(dockApps));
+                if (dock.remove(i.getData().getSchemeSpecificPart())) storeDock(dock);
+            }
+            installedApps = null;
+            colorCache.clear();
+            buildApps();
+        }
     };
 
     // ---------------------------------------------------------------- lifecycle
@@ -283,6 +301,7 @@ public class MainActivity extends Activity {
         title = text(34, "sans-serif-light", Color.WHITE);
         title.setShadowLayer(dp(18), 0, 0, 0x66000000);
         title.setSingleLine(true);
+        title.setEllipsize(android.text.TextUtils.TruncateAt.END);
         bottom.addView(title, new LinearLayout.LayoutParams(-2, -2));
         ((LinearLayout.LayoutParams) title.getLayoutParams()).setMargins(dp(8), 0, 0, dp(14));
 
@@ -291,18 +310,27 @@ public class MainActivity extends Activity {
         dockRow.setGravity(Gravity.CENTER);
         dockRow.setClipChildren(false);
         dockRow.setClipToPadding(false);
-        dockRow.setPadding(dp(20), dp(22), dp(20), dp(22));
         GradientDrawable band = new GradientDrawable();
         band.setCornerRadius(dp(26));
         band.setColor(0x1FFFFFFF);
         band.setStroke(dp(1), 0x14FFFFFF);
-        dockRow.setBackground(band);
         LinearLayout dockBar = new LinearLayout(this);
         dockBar.setGravity(Gravity.CENTER_VERTICAL);
         bottom.addView(dockBar, new LinearLayout.LayoutParams(-1, -2));
-        HorizontalScrollView favorites = new HorizontalScrollView(this);
+        favorites = new HorizontalScrollView(this) {
+            @Override protected int computeScrollDeltaToGetChildRectOnScreen(android.graphics.Rect rect) {
+                return 0;
+            }
+        };
+        favorites.setBackground(band);
+        favorites.setFocusable(false);
+        favorites.setClipToPadding(true);
         favorites.setHorizontalScrollBarEnabled(false);
         favorites.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        favorites.addOnLayoutChangeListener((v, left, top, right, bottomEdge, oldLeft, oldTop, oldRight, oldBottom) -> {
+            if (right - left != oldRight - oldLeft) layoutFavorites(right - left);
+            scrollFavoritesToFocus();
+        });
         favorites.addView(dockRow, new FrameLayout.LayoutParams(-2, -2));
         dockBar.addView(favorites, new LinearLayout.LayoutParams(0, -2, 1f));
         allAppsButton = pill("", R.drawable.ic_apps);
@@ -353,6 +381,20 @@ public class MainActivity extends Activity {
         date.setPadding(0, 0, dp(16), 0); // letterSpacing is not counted in the measured width
         date.setLetterSpacing(0.22f);
         left.addView(date);
+        liveTvButton = pill("Эфирное ТВ", R.drawable.ic_tv);
+        GradientDrawable tvBackground = new GradientDrawable();
+        tvBackground.setCornerRadius(dp(18));
+        tvBackground.setColor(0xE6222B36);
+        tvBackground.setStroke(dp(1), 0x80FFFFFF);
+        liveTvButton.setBackground(tvBackground);
+        liveTvButton.setOnFocusChangeListener((v, has) -> {
+            tvBackground.setColor(has ? 0xFFF4F7FA : 0xE6222B36);
+            liveTvButton.setTextColor(has ? 0xFF101820 : Color.WHITE);
+            if (has) lastFocusedId = v.getId();
+        });
+        updateLiveTvIcon();
+        liveTvButton.setOnClickListener(v -> openLiveTv());
+        left.addView(liveTvButton, llp(-2, dp(36), 0, dp(14), 0, 0));
         for (TextView t : new TextView[]{greeting, clock, ampm, date}) t.setShadowLayer(dp(10), 0, dp(1), 0xB3000000);
         header.addView(left, new FrameLayout.LayoutParams(dp(420), -2, Gravity.START | Gravity.TOP));
 
@@ -371,6 +413,16 @@ public class MainActivity extends Activity {
         }
         header.addView(right, new FrameLayout.LayoutParams(-2, -2, Gravity.END | Gravity.TOP));
         return header;
+    }
+
+    private void updateLiveTvIcon() {
+        Drawable icon = liveTvApp != null ? copyArt(liveTvApp.icon) : getDrawable(R.drawable.ic_tv);
+        int max = dp(22);
+        int w = Math.max(1, icon.getIntrinsicWidth());
+        int h = Math.max(1, icon.getIntrinsicHeight());
+        float scale = (float) max / Math.max(w, h);
+        icon.setBounds(0, 0, Math.max(1, Math.round(w * scale)), Math.max(1, Math.round(h * scale)));
+        liveTvButton.setCompoundDrawables(icon, null, null, null);
     }
 
     private TextView pill(String label, int icon) {
@@ -421,8 +473,11 @@ public class MainActivity extends Activity {
             a.pkg = ai.packageName;
             a.label = String.valueOf(ri.loadLabel(pm));
             a.component = new ComponentName(ai.packageName, ai.name);
-            a.art = compactIcon(ri.loadIcon(pm));
+            a.activity = ai;
+            a.icon = ri.loadIcon(pm);
             a.tvApp = ri.filter != null && ri.filter.hasCategory(Intent.CATEGORY_LEANBACK_LAUNCHER);
+            Drawable banner = a.tvApp ? ai.loadBanner(pm) : null;
+            a.art = banner != null ? banner : a.icon;
             a.color = sampleColor(a.pkg, a.art);
             byPkg.put(a.pkg, a);
         }
@@ -439,10 +494,14 @@ public class MainActivity extends Activity {
             selected = ((App) focused.getTag()).pkg;
         }
         focusPkg = null;
-        if (installedApps == null) installedApps = loadApps();
+        if (installedApps == null) {
+            installedApps = loadApps();
+            liveTvApp = findLiveTvApp();
+            updateLiveTvIcon();
+        }
         List<App> dock = new ArrayList<>();
         for (String pkg : dockApps) {
-            for (App app : installedApps) if (pkg.equals(app.pkg)) { dock.add(app); break; }
+            for (App app : installedApps) if (app != liveTvApp && pkg.equals(app.pkg)) { dock.add(app); break; }
         }
         List<App> rest = installedApps;
         dockRow.removeAllViews();
@@ -450,8 +509,11 @@ public class MainActivity extends Activity {
         dockCards.clear();
         gridCards.clear();
         for (App app : dock) {
-            dockRow.addView(tile(app, true), llp(tileWidth, -2, dp(8), 0, dp(8), 0));
+            dockRow.addView(tile(app, true), llp(dockTileWidth, -2, dp(6), 0, dp(6), 0));
         }
+        int viewport = favorites.getWidth();
+        layoutFavorites(viewport > 0 ? viewport : getResources().getDisplayMetrics().widthPixels
+                - 2 * dp(48) - dp(48) - dp(10));
 
         LinearLayout row = null;
         for (int i = 0; i < rest.size(); i++) {
@@ -474,7 +536,47 @@ public class MainActivity extends Activity {
                 break;
             }
         }
-        target.requestFocus();
+        if (!showingAllApps && dockCards.isEmpty()) title.setText("");
+        if ((focused == null || focused.getTag() instanceof App || selected != null) && target != focused) {
+            target.requestFocus();
+        }
+        scrollFavoritesToFocus();
+    }
+
+    private void layoutFavorites(int viewportWidth) {
+        if (viewportWidth <= 0) return;
+        int side = dp(16);
+        int gap = 2 * dp(6);
+        int available = viewportWidth - 2 * side;
+        if (available < VISIBLE_FAVORITES * (gap + 1)) return;
+        int slot = available / VISIBLE_FAVORITES;
+        dockTileWidth = slot - gap;
+        favorites.setPadding(side, dp(18), side + available % VISIBLE_FAVORITES, dp(18));
+        int height = Math.max(1, dockTileWidth * 9 / 16);
+        for (View card : dockCards) {
+            View box = (View) card.getParent();
+            ViewGroup.LayoutParams boxParams = box.getLayoutParams();
+            if (boxParams.width != dockTileWidth) {
+                boxParams.width = dockTileWidth;
+                box.setLayoutParams(boxParams);
+            }
+            ViewGroup.LayoutParams cardParams = card.getLayoutParams();
+            if (cardParams.height != height) {
+                cardParams.height = height;
+                card.setLayoutParams(cardParams);
+            }
+        }
+    }
+
+    private void scrollFavoritesToFocus() {
+        int selected = dockCards.indexOf(getCurrentFocus());
+        int first = Math.min(firstVisibleFavorite, Math.max(0, dockCards.size() - VISIBLE_FAVORITES));
+        if (selected >= 0) {
+            first = Math.min(first, selected);
+            first = Math.max(first, selected - VISIBLE_FAVORITES + 1);
+        }
+        firstVisibleFavorite = first;
+        favorites.scrollTo(first * (dockTileWidth + 2 * dp(6)), 0);
     }
 
     /** A 16:9 card with the app's banner; the name shows under it while focused. */
@@ -500,7 +602,7 @@ public class MainActivity extends Activity {
         card.setBackground(bg);
 
         ImageView img = new ImageView(this);
-        img.setImageDrawable(app.art.getConstantState().newDrawable(getResources()).mutate());
+        img.setImageDrawable(copyArt(app.art));
         img.setScaleType(ImageView.ScaleType.FIT_CENTER);
         img.setPadding(dp(12), dp(8), dp(12), dp(8));
         card.addView(img, new FrameLayout.LayoutParams(-1, -1));
@@ -516,7 +618,8 @@ public class MainActivity extends Activity {
         shine.setAlpha(0f);
         card.addView(shine, new FrameLayout.LayoutParams(-1, -1));
 
-        box.addView(card, new LinearLayout.LayoutParams(-1, tileHeight));
+        int height = inDock ? Math.max(1, dockTileWidth * 9 / 16) : tileHeight;
+        box.addView(card, new LinearLayout.LayoutParams(-1, height));
 
         TextView label = text(11, "sans-serif-medium", Color.WHITE);
         label.setText(app.label);
@@ -525,10 +628,11 @@ public class MainActivity extends Activity {
         label.setEllipsize(android.text.TextUtils.TruncateAt.END);
         if (!inDock) box.addView(label, llp(-1, -2, 0, dp(10), 0, 0));
 
-        card.setOnClickListener(v -> launch(new Intent(Intent.ACTION_MAIN)
-                .addCategory(app.tvApp ? Intent.CATEGORY_LEANBACK_LAUNCHER : Intent.CATEGORY_LAUNCHER)
-                .setComponent(app.component)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)));
+        card.setOnClickListener(v -> openApp(app));
+        card.setOnLongClickListener(v -> {
+            showAppMenu(v, app);
+            return true;
+        });
         card.setOnFocusChangeListener((v, has) -> {
             shine.setAlpha(has ? 1f : 0f);
             if (!has) return;
@@ -538,6 +642,7 @@ public class MainActivity extends Activity {
                 setGlow(app.color);
                 fadeGlow(1f);
                 scroll.smoothScrollTo(0, 0);
+                scrollFavoritesToFocus();
             } else {
                 fadeGlow(0.35f);
                 scrollToRow(box);
@@ -553,17 +658,22 @@ public class MainActivity extends Activity {
         int d = dockCards.size(), g = gridCards.size();
         for (int i = 0; i < pills.size(); i++) {
             View p = pills.get(i);
-            p.setNextFocusLeftId(i == 0 ? p.getId() : pills.get(i - 1).getId());
+            p.setNextFocusLeftId(i == 0 ? liveTvButton.getId() : pills.get(i - 1).getId());
             p.setNextFocusRightId(i == pills.size() - 1 ? p.getId() : pills.get(i + 1).getId());
             p.setNextFocusUpId(p.getId());
-            p.setNextFocusDownId(d > 0 ? dockCards.get(Math.min(d - 1, d / 2)).getId() : allAppsButton.getId());
+            p.setNextFocusDownId(d > 0 ? dockCards.get(0).getId() : allAppsButton.getId());
         }
         int topId = pills.get(0).getId();
+        liveTvButton.setNextFocusRightId(topId);
+        liveTvButton.setNextFocusDownId(d > 0 ? dockCards.get(0).getId() : allAppsButton.getId());
+        liveTvButton.setNextFocusUpId(liveTvButton.getId());
+        liveTvButton.setNextFocusLeftId(liveTvButton.getId());
         allAppsButton.setNextFocusUpId(topId);
+        allAppsButton.setNextFocusRightId(allAppsButton.getId());
         allAppsButton.setNextFocusLeftId(d == 0 ? allAppsButton.getId() : dockCards.get(d - 1).getId());
         for (int i = 0; i < d; i++) {
             View c = dockCards.get(i);
-            c.setNextFocusUpId(topId);
+            c.setNextFocusUpId(i == 0 ? liveTvButton.getId() : topId);
             c.setNextFocusLeftId(i == 0 ? c.getId() : dockCards.get(i - 1).getId());
             c.setNextFocusRightId(i == d - 1 ? allAppsButton.getId() : dockCards.get(i + 1).getId());
             c.setNextFocusDownId(c.getId());
@@ -597,27 +707,65 @@ public class MainActivity extends Activity {
 
     private void showInputs(View anchor) {
         List<TextView> rows = new ArrayList<>();
-
         TvInputManager tim = (TvInputManager) getSystemService(TV_INPUT_SERVICE);
         List<TvInputInfo> inputs = new ArrayList<>();
-        // Only list HDMI etc. when a real TV app handles passthrough URIs; on some sets nothing does and
-        // a file manager's catch-all content:// filter would grab the tap instead.
-        if (tim != null && canOpenPassthrough()) for (TvInputInfo t : tim.getTvInputList()) {
-            if (t.isPassthroughInput() && (android.os.Build.VERSION.SDK_INT < 24 || !t.isHidden(this))) inputs.add(t);
+        if (tim != null) {
+            for (TvInputInfo input : tim.getTvInputList()) {
+                if (input.isPassthroughInput() && (android.os.Build.VERSION.SDK_INT < 24 || !input.isHidden(this))) {
+                    inputs.add(input);
+                }
+            }
         }
         Collections.sort(inputs, (x, y) -> inputLabel(x).compareToIgnoreCase(inputLabel(y)));
-        for (TvInputInfo t : inputs) {
-            rows.add(inputRow(inputLabel(t), () -> {
-                Intent i = new Intent(Intent.ACTION_VIEW, TvContract.buildChannelUriForPassthroughInput(t.getId()));
-                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                if (!launch(i)) openPackage(inputPickerPkg);
+        Intent picker = tvHandler(new Intent("com.android.tv.action.VIEW_INPUTS"), false);
+        for (TvInputInfo input : inputs) {
+            rows.add(inputRow(inputLabel(input), () -> {
+                Intent source = tvHandler(new Intent(Intent.ACTION_VIEW,
+                        TvContract.buildChannelUriForPassthroughInput(input.getId())), true);
+                if (source != null && launch(source)) return;
+                if (openInputPicker(picker)) {
+                    notifyUser("Выберите нужный вход в меню телевизора.");
+                } else {
+                    notifyUser("Прошивка не разрешает переключить этот вход из лаунчера. Нажмите кнопку источников на пульте.");
+                }
             }));
         }
-        if (isInstalled(liveTvPkg)) rows.add(inputRow("Эфирное ТВ", () -> openPackage(liveTvPkg)));
-        if (inputs.isEmpty() && isInstalled(inputPickerPkg)) rows.add(inputRow("Все источники…", () -> openPackage(inputPickerPkg)));
+        if (picker != null || packageIntent(inputPickerPkg) != null) {
+            rows.add(inputRow("Меню источников телевизора", () -> {
+                if (!openInputPicker(picker)) notifyUser("Меню источников недоступно. Нажмите кнопку источников на пульте.");
+            }));
+        }
+        if (rows.isEmpty()) {
+            notifyUser("Телевизор не предоставил список входов. Нажмите кнопку источников на пульте.");
+        } else {
+            showMenu(anchor, rows, dp(240));
+        }
+    }
 
-        if (rows.isEmpty()) rows.add(inputRow("Настройки", this::openSettings));
-        showMenu(anchor, rows, dp(200));
+    private boolean openInputPicker(Intent picker) {
+        if (picker != null && launch(picker)) return true;
+        Intent configured = packageIntent(inputPickerPkg);
+        return configured != null && launch(configured);
+    }
+
+    private App findLiveTvApp() {
+        for (App app : installedApps) {
+            if ((app.activity.applicationInfo.flags & ApplicationInfo.FLAG_SYSTEM) != 0
+                    && Arrays.asList("live tv", "live channels", "эфирное тв", "прямой эфир")
+                    .contains(app.label.trim().toLowerCase(Locale.ROOT))) return app;
+        }
+        for (String pkg : new String[]{liveTvPkg.split("/")[0], "com.android.tv",
+                "com.google.android.tv", "com.realtek.dtv", "com.realtek.tv.atv"}) {
+            for (App app : installedApps) if (pkg.equals(app.pkg)) return app;
+        }
+        return null;
+    }
+
+    private void openLiveTv() {
+        if (liveTvApp != null && openApp(liveTvApp)) return;
+        Intent configured = packageIntent(liveTvPkg);
+        if (configured != null && launch(configured)) return;
+        notifyUser("Приложение эфирного ТВ не найдено. Откройте эфир кнопкой источников на пульте.");
     }
 
     /** Long-press menu for a tile: pin to / remove from the dock, move within it, uninstall. */
@@ -626,9 +774,9 @@ public class MainActivity extends Activity {
         dock.addAll(Arrays.asList(dockApps));
         int at = dock.indexOf(app.pkg);
         List<TextView> rows = new ArrayList<>();
-        if (at < 0) {
+        if (at < 0 && app != liveTvApp) {
             rows.add(inputRow("Добавить в избранное", () -> { dock.add(app.pkg); saveDock(dock, app.pkg); }));
-        } else {
+        } else if (at >= 0) {
             if (at > 0) rows.add(inputRow("Сдвинуть влево", () -> {
                 Collections.swap(dock, at, at - 1); saveDock(dock, app.pkg);
             }));
@@ -637,14 +785,28 @@ public class MainActivity extends Activity {
             }));
             rows.add(inputRow("Убрать из избранного", () -> { dock.remove(app.pkg); saveDock(dock, app.pkg); }));
         }
-        showMenu(card, rows, dp(240));
+        int systemFlags = ApplicationInfo.FLAG_SYSTEM | ApplicationInfo.FLAG_UPDATED_SYSTEM_APP;
+        if ((app.activity.applicationInfo.flags & systemFlags) == 0) {
+            rows.add(inputRow("Удалить приложение", () -> uninstall(app)));
+        }
+        if (!rows.isEmpty()) showMenu(card, rows, dp(240));
+        else notifyUser("Эфирное ТВ доступно отдельной кнопкой на главном экране.");
+    }
+
+    private void uninstall(App app) {
+        Intent remove = new Intent(Intent.ACTION_UNINSTALL_PACKAGE, Uri.fromParts("package", app.pkg, null));
+        if (!launch(remove)) notifyUser("Телевизор не открыл окно удаления приложения.");
     }
 
     private void saveDock(List<String> dock, String focus) {
-        dockApps = dock.toArray(new String[0]);
-        getPreferences(MODE_PRIVATE).edit().putString("dock", android.text.TextUtils.join(",", dock)).apply();
+        storeDock(dock);
         focusPkg = focus;
         buildApps();
+    }
+
+    private void storeDock(List<String> dock) {
+        dockApps = dock.toArray(new String[0]);
+        getPreferences(MODE_PRIVATE).edit().putString("dock", android.text.TextUtils.join(",", dock)).apply();
     }
 
     /** A focusable dropdown of rows under the anchor; each row's tag is the Runnable it runs. */
@@ -658,7 +820,15 @@ public class MainActivity extends Activity {
         bg.setStroke(dp(1), 0x26FFFFFF);
         list.setBackground(bg);
 
-        PopupWindow pw = new PopupWindow(list, width, -2, true);
+        ScrollView menuScroll = new ScrollView(this) {
+            @Override public boolean dispatchKeyEvent(KeyEvent event) {
+                if (swallowLongPressRelease(event)) return true;
+                return super.dispatchKeyEvent(event);
+            }
+        };
+        menuScroll.setVerticalScrollBarEnabled(false);
+        menuScroll.addView(list);
+        PopupWindow pw = new PopupWindow(menuScroll, width, -2, true);
         for (TextView r : rows) {
             r.setOnClickListener(v -> { pw.dismiss(); ((Runnable) v.getTag()).run(); });
             list.addView(r, new LinearLayout.LayoutParams(-1, dp(36)));
@@ -680,27 +850,36 @@ public class MainActivity extends Activity {
         int[] at = new int[2];
         anchor.getLocationOnScreen(at);
         int below = getResources().getDisplayMetrics().heightPixels - (at[1] + anchor.getHeight());
-        int yoff = below >= list.getMeasuredHeight() + dp(16) ? dp(8)
-                : -(anchor.getHeight() + list.getMeasuredHeight() + dp(8));
+        int naturalHeight = list.getMeasuredHeight();
+        boolean opensBelow = below >= naturalHeight + dp(16) || below >= at[1];
+        int height = Math.min(naturalHeight, Math.max(dp(48), (opensBelow ? below : at[1]) - dp(16)));
+        pw.setHeight(height);
+        int yoff = opensBelow ? dp(8) : -(anchor.getHeight() + height + dp(8));
         pw.showAsDropDown(anchor, 0, yoff, Gravity.START);
         rows.get(0).requestFocus();
     }
 
-    private boolean canOpenPassthrough() {
-        Intent probe = new Intent(Intent.ACTION_VIEW, TvContract.buildChannelUriForPassthroughInput("probe"));
-        for (ResolveInfo ri : getPackageManager().queryIntentActivities(probe, PackageManager.GET_RESOLVED_FILTER)) {
-            if (ri.filter == null) continue;
-            for (int i = 0; i < ri.filter.countDataAuthorities(); i++) {
-                if (TvContract.AUTHORITY.equals(ri.filter.getDataAuthority(i).getHost())) return true;
+    private Intent tvHandler(Intent intent, boolean requireTvAuthority) {
+        int flags = PackageManager.MATCH_DEFAULT_ONLY | PackageManager.GET_RESOLVED_FILTER;
+        for (ResolveInfo ri : getPackageManager().queryIntentActivities(intent, flags)) {
+            ActivityInfo info = ri.activityInfo;
+            if ((info.applicationInfo.flags & ApplicationInfo.FLAG_SYSTEM) == 0 || !info.exported) continue;
+            if (!requireTvAuthority) return intent.setComponent(new ComponentName(info.packageName, info.name));
+            if (ri.filter != null) {
+                for (int i = 0; i < ri.filter.countDataAuthorities(); i++) {
+                    if (TvContract.AUTHORITY.equals(ri.filter.getDataAuthority(i).getHost())) {
+                        return intent.setComponent(new ComponentName(info.packageName, info.name));
+                    }
+                }
             }
         }
-        return false;
+        return null;
     }
 
     private String inputLabel(TvInputInfo t) {
         CharSequence c = android.os.Build.VERSION.SDK_INT >= 24 ? t.loadCustomLabel(this) : null;
         if (c == null || c.length() == 0) c = t.loadLabel(this);
-        return String.valueOf(c);
+        return c != null && c.length() != 0 ? c.toString() : "Источник ТВ";
     }
 
     private TextView inputRow(String label, Runnable action) {
@@ -839,17 +1018,9 @@ public class MainActivity extends Activity {
         handler.postDelayed(rotateWallpaper, Math.max(1000, delay));
     }
 
-    private Drawable compactIcon(Drawable original) {
-        int max = lightMode ? 80 : 144;
-        int w = original.getIntrinsicWidth();
-        int h = original.getIntrinsicHeight();
-        float ratio = (float) Math.max(1, w) / Math.max(1, h);
-        int width = ratio >= 1 ? max : Math.max(1, Math.round(max * ratio));
-        int height = ratio <= 1 ? max : Math.max(1, Math.round(max / ratio));
-        Bitmap bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
-        original.setBounds(0, 0, width, height);
-        original.draw(new Canvas(bitmap));
-        return new BitmapDrawable(getResources(), bitmap);
+    private Drawable copyArt(Drawable original) {
+        Drawable.ConstantState state = original.getConstantState();
+        return state == null ? original : state.newDrawable(getResources()).mutate();
     }
 
     /** Sample the app icon for the background glow. */
@@ -860,8 +1031,13 @@ public class MainActivity extends Activity {
         try {
             Bitmap bm = Bitmap.createBitmap(24, 14, Bitmap.Config.ARGB_8888);
             Canvas c = new Canvas(bm);
-            d.setBounds(0, 0, 24, 14);
-            d.draw(c);
+            android.graphics.Rect oldBounds = d.copyBounds();
+            try {
+                d.setBounds(0, 0, 24, 14);
+                d.draw(c);
+            } finally {
+                d.setBounds(oldBounds);
+            }
             float[] hsv = new float[3];
             double r = 0, g = 0, b = 0, w = 0;
             for (int y = 0; y < 14; y++) for (int x = 0; x < 24; x++) {
@@ -883,8 +1059,6 @@ public class MainActivity extends Activity {
         return color;
     }
 
-    // ---------------------------------------------------------------- entrance
-
     // ---------------------------------------------------------------- helpers
 
     private boolean launch(Intent i) {
@@ -897,40 +1071,26 @@ public class MainActivity extends Activity {
         }
     }
 
-    /**
-     * The TV's own settings, as the stock launcher opens them: the top LEANBACK_SETTINGS entry. Some boxes
-     * also ship the phone Settings app, which wins a plain ACTION_SETTINGS.
-     */
-    private void openSettings() {
-        Intent q = new Intent(Intent.ACTION_MAIN).addCategory("android.intent.category.LEANBACK_SETTINGS");
-        ResolveInfo best = null;
-        for (ResolveInfo ri : getPackageManager().queryIntentActivities(q, 0)) {
-            if (best == null || ri.priority > best.priority) best = ri;
-        }
-        if (best != null && launch(new Intent(Intent.ACTION_MAIN)
-                .setComponent(new ComponentName(best.activityInfo.packageName, best.activityInfo.name)))) return;
-        launch(new Intent(Settings.ACTION_SETTINGS));
+    private boolean openApp(App app) {
+        return launch(new Intent(Intent.ACTION_MAIN)
+                .addCategory(app.tvApp ? Intent.CATEGORY_LEANBACK_LAUNCHER : Intent.CATEGORY_LAUNCHER)
+                .setComponent(app.component)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED));
     }
 
     /** pkg is a package name, or "pkg/.Activity" when the app's launch intent is the wrong screen. */
-    private boolean isInstalled(String pkg) {
-        if (pkg == null || pkg.isEmpty()) return false;
-        try {
-            getPackageManager().getPackageInfo(pkg.split("/")[0], 0);
-            return true;
-        } catch (PackageManager.NameNotFoundException e) {
-            return false;
-        }
-    }
-
-    private void openPackage(String pkg) {
+    private Intent packageIntent(String pkg) {
+        if (pkg.isEmpty()) return null;
         if (pkg.contains("/")) {
-            launch(new Intent(Intent.ACTION_MAIN).setComponent(ComponentName.unflattenFromString(pkg)));
-            return;
+            ComponentName name = ComponentName.unflattenFromString(pkg);
+            return name == null ? null : new Intent(Intent.ACTION_MAIN).setComponent(name);
         }
         Intent i = getPackageManager().getLeanbackLaunchIntentForPackage(pkg);
-        if (i == null) i = getPackageManager().getLaunchIntentForPackage(pkg);
-        if (i != null) launch(i);
+        return i != null ? i : getPackageManager().getLaunchIntentForPackage(pkg);
+    }
+
+    private void notifyUser(String message) {
+        Toast.makeText(this, message, Toast.LENGTH_LONG).show();
     }
 
     private TextView text(float sp, String family, int color) {
@@ -967,23 +1127,33 @@ public class MainActivity extends Activity {
 
     private boolean swallowOkUp;
 
+    private static boolean isOk(int key) {
+        return key == KeyEvent.KEYCODE_DPAD_CENTER || key == KeyEvent.KEYCODE_ENTER;
+    }
+
+    private boolean swallowLongPressRelease(KeyEvent event) {
+        if (!swallowOkUp || !isOk(event.getKeyCode())) return false;
+        if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
+            swallowOkUp = false;
+            return false;
+        }
+        if (event.getAction() == KeyEvent.ACTION_UP) swallowOkUp = false;
+        return true;
+    }
+
     @Override
     public boolean dispatchKeyEvent(KeyEvent e) {
+        if (swallowLongPressRelease(e)) return true;
         int key = e.getKeyCode();
         View focused = getCurrentFocus();
         boolean onTile = focused != null && focused.getTag() instanceof App;
-        boolean ok = key == KeyEvent.KEYCODE_DPAD_CENTER || key == KeyEvent.KEYCODE_ENTER;
         // Holding OK on a tile opens its menu (pin, move, uninstall) instead of launching it.
-        if (ok && onTile && e.getAction() == KeyEvent.ACTION_DOWN && e.getRepeatCount() > 0) {
+        if (isOk(key) && onTile && e.getAction() == KeyEvent.ACTION_DOWN && e.getRepeatCount() > 0) {
             if (e.getRepeatCount() == 1) {
                 swallowOkUp = true;
                 focused.setPressed(false);
                 showAppMenu(focused, (App) focused.getTag());
             }
-            return true;
-        }
-        if (ok && swallowOkUp && e.getAction() == KeyEvent.ACTION_UP) {
-            swallowOkUp = false;
             return true;
         }
         // Menu key: the tile's menu on a tile, otherwise the Inputs dropdown.

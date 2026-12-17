@@ -8,6 +8,7 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.os.Build;
@@ -18,7 +19,8 @@ import android.view.View;
 
 public final class LauncherSettings extends Activity {
     private static final String[] MODES = {"Автоматический", "Облегчённый", "Стандартный"};
-    private String[] options;
+    private static final String[] STARTUP_OPTIONS = {"Сделать лаунчером по умолчанию", "Вернуть стандартный лаунчер",
+            "Автозапуск при включении телевизора", "Проверить статус основного лаунчера", "Режим производительности"};
 
     static SharedPreferences preferences(Context context) {
         return context.getSharedPreferences("launcher_options", MODE_PRIVATE);
@@ -48,27 +50,65 @@ public final class LauncherSettings extends Activity {
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         setContentView(new View(this));
-        options = new String[]{"Сделать лаунчером по умолчанию", "Вернуть стандартный лаунчер",
-                "Автозапуск при включении телевизора", "Проверить статус основного лаунчера",
-                "Режим производительности", "Обновление приложения", "Настройки телевизора", "ADB и оптимизация системы", "Первоначальная настройка"};
+        showOptions();
+    }
+
+    private void showOptions() {
+        String[] options = {"Настройки телевизора", "Главный экран", "Запуск и производительность",
+                "Обновление приложения", "Дополнительно"};
         new AlertDialog.Builder(this).setTitle("Настройки «Мой ТВ»").setItems(options, (d, which) -> {
+            switch (which) {
+                case 0: openTvSettings(); break;
+                case 1: message("Главный экран",
+                        "Кнопка с четырьмя квадратами открывает каталог. Удерживайте OK на плитке, чтобы добавить её в избранное, переместить или убрать с главного экрана.",
+                        this::showOptions); break;
+                case 2: startupOptions(); break;
+                case 3: openSection(UpdateActivity.class); break;
+                default: additionalOptions();
+            }
+        }).setNegativeButton("Назад", (d, w) -> finish()).setOnCancelListener(d -> finish()).show();
+    }
+
+    private void startupOptions() {
+        new AlertDialog.Builder(this).setTitle("Запуск и производительность").setItems(STARTUP_OPTIONS, (d, which) -> {
             switch (which) {
                 case 0: chooseHome(false); break;
                 case 1: chooseHome(true); break;
                 case 2: boot(); break;
                 case 3: status(); break;
-                case 4: performance(); break;
-                case 5: startActivity(new Intent(this, UpdateActivity.class)); finish(); break;
-                case 6:
-                    if (!open(new Intent(Settings.ACTION_SETTINGS), true)) {
-                        message("Настройки телевизора", "Телевизор не открыл системные настройки.");
-                    }
-                    break;
-                case 7: startActivity(new Intent(this, SystemOptimizationActivity.class)); finish(); break;
-                default: message("Первоначальная настройка",
-                        "Скопируйте APK на флешку и откройте его в файловом менеджере телевизора. Разрешите установку из этого источника, если Android попросит. Откройте «Мой ТВ» из списка приложений. Кнопка с четырьмя квадратами открывает каталог. Удерживайте OK на приложении, чтобы добавить его в избранное.");
+                default: performance();
             }
-        }).setNegativeButton("Назад", (d, w) -> finish()).setOnCancelListener(d -> finish()).show();
+        }).setNegativeButton("Назад", (d, w) -> showOptions()).setOnCancelListener(d -> showOptions()).show();
+    }
+
+    private void additionalOptions() {
+        String[] options = {"ADB и оптимизация системы", "Первоначальная настройка"};
+        new AlertDialog.Builder(this).setTitle("Дополнительно").setItems(options, (d, which) -> {
+            if (which == 0) openSection(SystemOptimizationActivity.class);
+            else message(options[1],
+                    "Скопируйте APK на флешку и откройте его в файловом менеджере телевизора. Разрешите установку из этого источника, если Android попросит. Откройте «Мой ТВ» из списка приложений.",
+                    this::additionalOptions);
+        }).setNegativeButton("Назад", (d, w) -> showOptions()).setOnCancelListener(d -> showOptions()).show();
+    }
+
+    private void openSection(Class<? extends Activity> section) {
+        startActivity(new Intent(this, section));
+        finish();
+    }
+
+    private void openTvSettings() {
+        Intent settings = new Intent(Intent.ACTION_MAIN).addCategory("android.intent.category.LEANBACK_SETTINGS");
+        ResolveInfo best = null;
+        for (ResolveInfo candidate : getPackageManager().queryIntentActivities(settings, 0)) {
+            if (!candidate.activityInfo.exported
+                    || (candidate.activityInfo.applicationInfo.flags & ApplicationInfo.FLAG_SYSTEM) == 0) continue;
+            if (best == null || candidate.priority > best.priority) best = candidate;
+        }
+        if (best != null && open(settings.setComponent(new ComponentName(
+                best.activityInfo.packageName, best.activityInfo.name)), true)) return;
+        if (open(new Intent(Settings.ACTION_SETTINGS).setPackage("com.android.tv.settings"), true)
+                || open(new Intent(Settings.ACTION_SETTINGS), true)) return;
+        message("Настройки телевизора", "Телевизор не открыл системные настройки.", this::showOptions);
     }
 
     private void chooseHome(boolean restore) {
@@ -81,14 +121,14 @@ public final class LauncherSettings extends Activity {
         String hint = restore
                 ? "В системном списке главных экранов выберите лаунчер производителя."
                 : "В системном списке главных экранов выберите «Мой ТВ».";
-        new AlertDialog.Builder(this).setTitle(restore ? options[1] : options[0])
+        new AlertDialog.Builder(this).setTitle(STARTUP_OPTIONS[restore ? 1 : 0])
                 .setMessage(hint + "\n\nЕсли такого меню нет, прошивка может ограничивать смену главного экрана. «Мой ТВ» доступна в списке приложений.")
                 .setPositiveButton("Открыть настройки Android", (d, w) -> {
                     if (!open(new Intent(Settings.ACTION_HOME_SETTINGS), true)
                             && !open(new Intent(Settings.ACTION_SETTINGS), true)) {
-                        message("Настройки недоступны", hint);
+                        message("Настройки недоступны", hint, this::startupOptions);
                     }
-                }).setNegativeButton("Назад", (d, w) -> finish()).setOnCancelListener(d -> finish()).show();
+                }).setNegativeButton("Назад", (d, w) -> startupOptions()).setOnCancelListener(d -> startupOptions()).show();
     }
 
     private boolean open(Intent intent, boolean close) {
@@ -108,11 +148,12 @@ public final class LauncherSettings extends Activity {
 
     private void boot() {
         if (Build.VERSION.SDK_INT >= 29) {
-            message(options[2], "При включении Android открывает выбранный главный экран. Современные версии Android ограничивают самостоятельное открытие приложений из фона. Выберите «Мой ТВ» главным экраном, если телевизор поддерживает эту настройку.");
+            message(STARTUP_OPTIONS[2], "При включении Android открывает выбранный главный экран. Современные версии Android ограничивают самостоятельное открытие приложений из фона. Выберите «Мой ТВ» главным экраном, если телевизор поддерживает эту настройку.",
+                    this::startupOptions);
             return;
         }
         boolean enabled = preferences(this).getBoolean("boot", false);
-        new AlertDialog.Builder(this).setTitle(options[2])
+        new AlertDialog.Builder(this).setTitle(STARTUP_OPTIONS[2])
                 .setMessage("Дополнительный запуск после полной загрузки Android. На некоторых прошивках и при выходе из сна приложение может не открыться автоматически.")
                 .setSingleChoiceItems(new String[]{"Выключен", "Включён"}, enabled ? 1 : 0, (d, i) -> {
                     boolean start = i == 1;
@@ -121,32 +162,32 @@ public final class LauncherSettings extends Activity {
                             start ? PackageManager.COMPONENT_ENABLED_STATE_ENABLED : PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
                             PackageManager.DONT_KILL_APP);
                     d.dismiss();
-                    finish();
-                }).setNegativeButton("Назад", (d, w) -> finish()).setOnCancelListener(d -> finish()).show();
+                    startupOptions();
+                }).setNegativeButton("Назад", (d, w) -> startupOptions()).setOnCancelListener(d -> startupOptions()).show();
     }
 
     private void status() {
         DisplayMetrics display = new DisplayMetrics();
         getWindowManager().getDefaultDisplay().getRealMetrics(display);
-        message(options[3], (isHome(this) ? "«Мой ТВ» выбран основным лаунчером."
+        message(STARTUP_OPTIONS[3], (isHome(this) ? "«Мой ТВ» выбран основным лаунчером."
                 : "«Мой ТВ» сейчас не выбран основным лаунчером.")
                 + "\nAndroid " + Build.VERSION.RELEASE + " (API " + Build.VERSION.SDK_INT + ")"
                 + "\nТекущий режим экрана: " + display.widthPixels + " × " + display.heightPixels
                 + "\nДоступная системе ОЗУ: " + memory(this).totalMem / (1024 * 1024) + " МБ"
-                + "\nПроизводительность: " + (light(this) ? "облегчённый режим" : "стандартный режим"));
+                + "\nПроизводительность: " + (light(this) ? "облегчённый режим" : "стандартный режим"), this::startupOptions);
     }
 
     private void performance() {
-        new AlertDialog.Builder(this).setTitle(options[4])
+        new AlertDialog.Builder(this).setTitle(STARTUP_OPTIONS[4])
                 .setSingleChoiceItems(MODES, preferences(this).getInt("performance", 0), (d, i) -> {
                     preferences(this).edit().putInt("performance", i).apply();
                     d.dismiss();
-                    finish();
-                }).setNegativeButton("Назад", (d, w) -> finish()).setOnCancelListener(d -> finish()).show();
+                    startupOptions();
+                }).setNegativeButton("Назад", (d, w) -> startupOptions()).setOnCancelListener(d -> startupOptions()).show();
     }
 
-    private void message(String title, String body) {
+    private void message(String title, String body, Runnable back) {
         new AlertDialog.Builder(this).setTitle(title).setMessage(body)
-                .setPositiveButton("Закрыть", (d, w) -> finish()).setOnCancelListener(d -> finish()).show();
+                .setPositiveButton("Назад", (d, w) -> back.run()).setOnCancelListener(d -> back.run()).show();
     }
 }
