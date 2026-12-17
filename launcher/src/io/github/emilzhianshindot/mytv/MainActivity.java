@@ -12,9 +12,7 @@ import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
-import android.graphics.Canvas;
 import android.graphics.Color;
-import android.graphics.Outline;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
@@ -33,7 +31,6 @@ import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
-import android.view.ViewOutlineProvider;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.HorizontalScrollView;
@@ -54,8 +51,7 @@ import java.util.Locale;
 import java.util.Map;
 
 /**
- * Apple TV style home screen: clock top-left, pills top-right, the focused dock app's name over an
- * ambient glow, a dock of pinned apps, and a separate app grid.
+ * TV home screen with the clock, quick actions, a dock of pinned apps and a separate app grid.
  * Plain framework views only (no AndroidX), no network, no background work.
  */
 public class MainActivity extends Activity {
@@ -70,15 +66,13 @@ public class MainActivity extends Activity {
         String pkg, label;
         ComponentName component;
         ActivityInfo activity;
-        Drawable art, icon;
+        Drawable banner, icon;
         boolean tvApp;
-        int color;
     }
 
     /** App to focus after the next buildApps(), so a pinned or moved tile keeps focus. */
     private String focusPkg;
 
-    private final Map<String, Integer> colorCache = new HashMap<>();
     private final List<View> dockCards = new ArrayList<>();
     private final List<View> gridCards = new ArrayList<>();
     private final List<View> pills = new ArrayList<>();
@@ -88,7 +82,6 @@ public class MainActivity extends Activity {
     private HorizontalScrollView favorites;
     private FrameLayout hero;
     private LinearLayout grid;
-    private View glow;
     private ImageView wallBack, wallFront;
     private View gridShade;
     private TextView allAppsButton, liveTvButton;
@@ -106,7 +99,6 @@ public class MainActivity extends Activity {
     private final Runnable rotateWallpaper = this::nextWallpaper;
     static final long WALLPAPER_INTERVAL_MS = 10 * 60 * 1000;
     private TextView greeting, clock, ampm, date, title, wifiPill, appsLabel;
-    private int glowColor = 0xFF3A3A3A;
     private int lastFocusedId = View.NO_ID;
     private int packageSeq;
     private PopupWindow inputsPopup;
@@ -123,7 +115,6 @@ public class MainActivity extends Activity {
                 if (dock.remove(i.getData().getSchemeSpecificPart())) storeDock(dock);
             }
             installedApps = null;
-            colorCache.clear();
             buildApps();
         }
     };
@@ -170,7 +161,6 @@ public class MainActivity extends Activity {
             wallBack.setImageDrawable(null);
             wallFront.setImageDrawable(null);
             installedApps = null;
-            colorCache.clear();
             buildApps();
         }
         UpdateActivity.checkIfEnabled(this);
@@ -188,7 +178,6 @@ public class MainActivity extends Activity {
         // getChangedPackages is API 26+; on older TVs the package receiver alone keeps the list fresh.
         if (android.os.Build.VERSION.SDK_INT >= 26 && getPackageManager().getChangedPackages(packageSeq) != null) {
             installedApps = null;
-            colorCache.clear();
             buildApps();
         }
 
@@ -240,7 +229,7 @@ public class MainActivity extends Activity {
         grid.setVisibility(show ? View.VISIBLE : View.GONE);
         scroll.scrollTo(0, 0);
         View target = show ? (gridCards.isEmpty() ? appsLabel : gridCards.get(0)) : allAppsButton;
-        fadeGlow(show ? 0.35f : 1f);
+        gridShade.setAlpha(show ? 1f : 0f);
         target.requestFocus();
     }
 
@@ -267,10 +256,6 @@ public class MainActivity extends Activity {
         try {
             wallpapers = getAssets().list("wallpapers");
         } catch (java.io.IOException ignored) { }
-
-        glow = new View(this);
-        root.addView(glow, new FrameLayout.LayoutParams(-1, -1));
-        setGlow(glowColor);
 
         scroll = new HomeScrollView(this);
         scroll.setVerticalScrollBarEnabled(false);
@@ -447,7 +432,7 @@ public class MainActivity extends Activity {
             bg.setColor(has ? 0xF2FFFFFF : 0x66000000);
             ((TextView) v).setTextColor(has ? 0xFF111111 : 0xE6FFFFFF);
             graphic.setTint(has ? 0xFF111111 : 0xE6FFFFFF);
-            if (has) { lastFocusedId = v.getId(); scroll.smoothScrollTo(0, 0); fadeGlow(1f); }
+            if (has) { lastFocusedId = v.getId(); scroll.smoothScrollTo(0, 0); }
         });
         return p;
     }
@@ -476,9 +461,7 @@ public class MainActivity extends Activity {
             a.activity = ai;
             a.icon = ri.loadIcon(pm);
             a.tvApp = ri.filter != null && ri.filter.hasCategory(Intent.CATEGORY_LEANBACK_LAUNCHER);
-            Drawable banner = a.tvApp ? ai.loadBanner(pm) : null;
-            a.art = banner != null ? banner : a.icon;
-            a.color = sampleColor(a.pkg, a.art);
+            a.banner = a.tvApp ? ai.loadBanner(pm) : null;
             byPkg.put(a.pkg, a);
         }
 
@@ -579,7 +562,7 @@ public class MainActivity extends Activity {
         favorites.scrollTo(first * (dockTileWidth + 2 * dp(6)), 0);
     }
 
-    /** A 16:9 card with the app's banner; the name shows under it while focused. */
+    /** A 16:9 card with the app's original banner or a centered icon. */
     private View tile(App app, boolean inDock) {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
@@ -591,32 +574,30 @@ public class MainActivity extends Activity {
         card.setFocusable(true);
         card.setClickable(true);
         card.setTag(app);
-        card.setClipToOutline(true);
-        card.setOutlineProvider(new ViewOutlineProvider() {
-            @Override public void getOutline(View v, Outline o) {
-                o.setRoundRect(0, 0, v.getWidth(), v.getHeight(), dp(10));
-            }
-        });
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(darken(app.color, 0.45f));
-        card.setBackground(bg);
+        if (app.banner == null) {
+            GradientDrawable backdrop = new GradientDrawable();
+            backdrop.setColor(0xCC202020);
+            backdrop.setCornerRadius(dp(10));
+            card.setBackground(backdrop);
+        }
 
         ImageView img = new ImageView(this);
-        img.setImageDrawable(copyArt(app.art));
+        img.setImageDrawable(copyArt(app.banner != null ? app.banner : app.icon));
         img.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        img.setPadding(dp(12), dp(8), dp(12), dp(8));
+        int horizontalInset = dp(app.banner != null ? 3 : 12);
+        int verticalInset = dp(app.banner != null ? 3 : 8);
+        img.setPadding(horizontalInset, verticalInset, horizontalInset, verticalInset);
         card.addView(img, new FrameLayout.LayoutParams(-1, -1));
 
-        // Focus ring and sheen, drawn above the art.
+        // The remote focus outline leaves the image colors intact.
         GradientDrawable ring = new GradientDrawable();
+        ring.setColor(Color.TRANSPARENT);
         ring.setCornerRadius(dp(10));
         ring.setStroke(dp(2), 0xE6FFFFFF);
-        ring.setOrientation(GradientDrawable.Orientation.TL_BR);
-        ring.setColors(new int[]{0x26FFFFFF, 0x00FFFFFF, 0x00FFFFFF});
-        View shine = new View(this);
-        shine.setBackground(ring);
-        shine.setAlpha(0f);
-        card.addView(shine, new FrameLayout.LayoutParams(-1, -1));
+        View focusOutline = new View(this);
+        focusOutline.setBackground(ring);
+        focusOutline.setAlpha(0f);
+        card.addView(focusOutline, new FrameLayout.LayoutParams(-1, -1));
 
         int height = inDock ? Math.max(1, dockTileWidth * 9 / 16) : tileHeight;
         box.addView(card, new LinearLayout.LayoutParams(-1, height));
@@ -634,17 +615,14 @@ public class MainActivity extends Activity {
             return true;
         });
         card.setOnFocusChangeListener((v, has) -> {
-            shine.setAlpha(has ? 1f : 0f);
+            focusOutline.setAlpha(has ? 1f : 0f);
             if (!has) return;
             lastFocusedId = v.getId();
             if (inDock) {
                 title.setText(app.label);
-                setGlow(app.color);
-                fadeGlow(1f);
                 scroll.smoothScrollTo(0, 0);
                 scrollFavoritesToFocus();
             } else {
-                fadeGlow(0.35f);
                 scrollToRow(box);
             }
         });
@@ -927,23 +905,6 @@ public class MainActivity extends Activity {
         wifiPill.setText(name);
     }
 
-    // ---------------------------------------------------------------- glow
-
-    private void setGlow(int color) {
-        glowColor = color;
-        GradientDrawable g = new GradientDrawable();
-        g.setGradientType(GradientDrawable.RADIAL_GRADIENT);
-        g.setGradientCenter(0.5f, 0.78f);
-        g.setGradientRadius(getResources().getDisplayMetrics().widthPixels * 0.62f);
-        g.setColors(new int[]{withAlpha(color, 0.5f), withAlpha(color, 0.14f), Color.TRANSPARENT});
-        glow.setBackground(g);
-    }
-
-    private void fadeGlow(float alpha) {
-        glow.setAlpha(alpha);
-        gridShade.setAlpha(alpha < 1f ? 1f : 0f);
-    }
-
     // ---------------------------------------------------------------- wallpaper
 
     private ImageView wallpaperLayer() {
@@ -1023,42 +984,6 @@ public class MainActivity extends Activity {
         return state == null ? original : state.newDrawable(getResources()).mutate();
     }
 
-    /** Sample the app icon for the background glow. */
-    private int sampleColor(String pkg, Drawable d) {
-        Integer cached = colorCache.get(pkg);
-        if (cached != null) return cached;
-        int color = 0xFF3A3A3A;
-        try {
-            Bitmap bm = Bitmap.createBitmap(24, 14, Bitmap.Config.ARGB_8888);
-            Canvas c = new Canvas(bm);
-            android.graphics.Rect oldBounds = d.copyBounds();
-            try {
-                d.setBounds(0, 0, 24, 14);
-                d.draw(c);
-            } finally {
-                d.setBounds(oldBounds);
-            }
-            float[] hsv = new float[3];
-            double r = 0, g = 0, b = 0, w = 0;
-            for (int y = 0; y < 14; y++) for (int x = 0; x < 24; x++) {
-                int p = bm.getPixel(x, y);
-                if (Color.alpha(p) < 128) continue;
-                Color.colorToHSV(p, hsv);
-                double weight = 0.05 + hsv[1] * hsv[2];
-                r += Color.red(p) * weight; g += Color.green(p) * weight; b += Color.blue(p) * weight; w += weight;
-            }
-            bm.recycle();
-            if (w > 0) {
-                Color.colorToHSV(Color.rgb((int) (r / w), (int) (g / w), (int) (b / w)), hsv);
-                if (hsv[1] > 0.12f) { hsv[1] = Math.max(hsv[1], 0.75f); hsv[2] = 0.85f; }
-                else { hsv[1] = 0f; hsv[2] = 0.45f; }
-                color = Color.HSVToColor(hsv);
-            }
-        } catch (RuntimeException ignored) { }
-        colorCache.put(pkg, color);
-        return color;
-    }
-
     // ---------------------------------------------------------------- helpers
 
     private boolean launch(Intent i) {
@@ -1115,14 +1040,6 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(w, h);
         p.setMargins(l, t, r, b);
         return p;
-    }
-
-    private static int withAlpha(int c, float a) {
-        return Color.argb(Math.round(a * 255), Color.red(c), Color.green(c), Color.blue(c));
-    }
-
-    private static int darken(int c, float f) {
-        return Color.rgb((int) (Color.red(c) * f), (int) (Color.green(c) * f), (int) (Color.blue(c) * f));
     }
 
     private boolean swallowOkUp;
