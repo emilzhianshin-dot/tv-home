@@ -12,7 +12,9 @@ import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Rect;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
@@ -68,6 +70,8 @@ public class MainActivity extends Activity {
         ActivityInfo activity;
         Drawable banner, icon;
         boolean tvApp;
+        GradientDrawable wallpaperTint;
+        boolean tintComputed;
     }
 
     /** App to focus after the next buildApps(), so a pinned or moved tile keeps focus. */
@@ -83,7 +87,7 @@ public class MainActivity extends Activity {
     private FrameLayout hero;
     private LinearLayout grid;
     private ImageView wallBack, wallFront;
-    private View gridShade;
+    private View wallpaperTint, gridShade;
     private TextView allAppsButton, liveTvButton;
     private App liveTvApp;
     private boolean showingAllApps;
@@ -229,6 +233,7 @@ public class MainActivity extends Activity {
         grid.setVisibility(show ? View.VISIBLE : View.GONE);
         scroll.scrollTo(0, 0);
         View target = show ? (gridCards.isEmpty() ? appsLabel : gridCards.get(0)) : allAppsButton;
+        wallpaperTint.setBackground(null);
         gridShade.setAlpha(show ? 1f : 0f);
         target.requestFocus();
     }
@@ -249,6 +254,8 @@ public class MainActivity extends Activity {
         scrim.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
                 new int[]{0xB3000000, 0x40000000, 0x26000000, 0x8C000000, 0xE6000000}));
         root.addView(scrim, new FrameLayout.LayoutParams(-1, -1));
+        wallpaperTint = new View(this);
+        root.addView(wallpaperTint, new FrameLayout.LayoutParams(-1, -1));
         gridShade = new View(this);
         gridShade.setBackgroundColor(0xB3000000);
         gridShade.setAlpha(0f);
@@ -616,6 +623,7 @@ public class MainActivity extends Activity {
         });
         card.setOnFocusChangeListener((v, has) -> {
             focusOutline.setAlpha(has ? 1f : 0f);
+            if (inDock) wallpaperTint.setBackground(has ? wallpaperTintFor(app) : null);
             if (!has) return;
             lastFocusedId = v.getId();
             if (inDock) {
@@ -982,6 +990,50 @@ public class MainActivity extends Activity {
     private Drawable copyArt(Drawable original) {
         Drawable.ConstantState state = original.getConstantState();
         return state == null ? original : state.newDrawable(getResources()).mutate();
+    }
+
+    private GradientDrawable wallpaperTintFor(App app) {
+        if (app.tintComputed) return app.wallpaperTint;
+        app.tintComputed = true;
+
+        Drawable art = app.banner != null ? app.banner : app.icon;
+        int size = 16;
+        Bitmap sample = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
+        Rect bounds = art.copyBounds();
+        int[] pixels = new int[size * size];
+        try {
+            art.setBounds(0, 0, size, size);
+            art.draw(new Canvas(sample));
+            sample.getPixels(pixels, 0, size, 0, 0, size, size);
+        } catch (RuntimeException ignored) {
+            return null;
+        } finally {
+            art.setBounds(bounds);
+            sample.recycle();
+        }
+
+        float weight = 0, red = 0, green = 0, blue = 0;
+        float[] hsv = new float[3];
+        for (int color : pixels) {
+            Color.colorToHSV(color, hsv);
+            float importance = Color.alpha(color) / 255f * hsv[1] * hsv[1] * hsv[2];
+            weight += importance;
+            red += Color.red(color) * importance;
+            green += Color.green(color) * importance;
+            blue += Color.blue(color) * importance;
+        }
+        if (weight < 1f) return null;
+        Color.RGBToHSV(Math.round(red / weight), Math.round(green / weight), Math.round(blue / weight), hsv);
+        hsv[1] = Math.min(0.8f, hsv[1]);
+        hsv[2] = 0.9f;
+
+        GradientDrawable tint = new GradientDrawable();
+        tint.setGradientType(GradientDrawable.RADIAL_GRADIENT);
+        tint.setGradientCenter(0.5f, 0.8f);
+        tint.setGradientRadius(getResources().getDisplayMetrics().widthPixels * 0.62f);
+        tint.setColors(new int[]{Color.HSVToColor(48, hsv), Color.HSVToColor(12, hsv), Color.TRANSPARENT});
+        app.wallpaperTint = tint;
+        return tint;
     }
 
     // ---------------------------------------------------------------- helpers
